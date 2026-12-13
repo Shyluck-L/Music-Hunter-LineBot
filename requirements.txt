@@ -1,7 +1,8 @@
-gradio
-requests
 
 flask
 gunicorn
 line-bot-sdk>=3,<4
 python-dotenv
+requests
+gradio
+google-genai
