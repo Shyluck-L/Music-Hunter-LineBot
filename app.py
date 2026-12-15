@@ -18,9 +18,9 @@ if not GEMINI_KEY or not TAVILY_KEY:
 
 client = genai.Client(api_key=GEMINI_KEY)
 session = requests.Session()
-session.headers.update({'User-Agent': 'AIMusicHunterStudentProject/2.4.6 (educational)', 'Accept': 'application/json'})
+session.headers.update({'User-Agent': 'AIMusicHunterStudentProject/2.7.1 (educational)', 'Accept': 'application/json'})
 MB = 'https://musicbrainz.org/ws/2'
-FLAG_DIR = Path('flagged/V2_4_6')
+FLAG_DIR = Path('flagged/V2_7_1')
 cache, cache_lock, mb_lock = {}, threading.Lock(), threading.Lock()
 last_mb = 0.0
 
@@ -428,89 +428,144 @@ def edition_result(album, artist, medium, want_bonus):
     return out + shops(group['title'], credit(group), medium)
 
 
-def recordings_for(song, artist, budget, limit=3):
-    queries = []
-    for s in aliases(song, SONGS):
-        if artist:
-            for a in aliases(artist, ARTISTS):
-                queries.append(f'recording:"{esc(s)}" AND artist:"{esc(a)}"')
-        queries.append(f'recording:"{esc(s)}"')
-    found = {}
-    titles = {norm(s) for s in aliases(song, SONGS)}
-    for q in list(dict.fromkeys(queries))[:limit]:
-        if budget['left'] <= 0: break
-        data, err = mb('recording', {'query': q, 'limit': 100}, budget)
-        if err: continue
-        for rec in data.get('recordings', []):
-            if rec.get('id') and same_artist(rec, artist) and norm(rec.get('title')) in titles:
-                found[rec['id']] = rec
-        if found: break
-    return list(found.values())
+def hint_artists(song):
+    key = ('v271-hints', norm(song))
+    hit = getcache(key)
+    if hit is not None: return hit
+    sources = tavily_search(f'"{song}" song singer artist')
+    if not sources: return []
+    evidence = [{'title': x.get('title', '')[:160], 'snippet': x.get('content', '')[:350]} for x in sources[:5]]
+    try:
+        prompt = '根據搜尋摘要，列出明確與該歌曲有關的歌手。僅輸出 JSON：{"artists":["歌手名稱"]}。最多三位，不可猜測，名字必須在摘要出現。歌曲：' + song + '\n來源：' + json.dumps(evidence, ensure_ascii=False)
+        data = gemini(prompt)
+        names = data.get('artists') or []
+        text = norm(' '.join(x['title'] + ' ' + x['snippet'] for x in evidence))
+        found = []
+        for name in names if isinstance(names, list) else []:
+            if isinstance(name, str) and 2 <= len(name.strip()) <= 80 and norm(name) in text and norm(name) not in {norm(x) for x in found}:
+                found.append(name.strip())
+        putcache(key, found[:3])
+        return found[:3]
+    except Exception as e:
+        print('Artist hints:', repr(e))
+        return []
 
+
+def recordings_for_detailed(song, artist, budget, pages=2):
+    pages = max(1, min(6, int(pages)))
+    key = ('v271-rec', norm(song), norm(artist), pages)
+    hit = getcache(key)
+    if hit is not None: return hit, [], True
+    titles = {norm(x) for x in aliases(song, SONGS)}
+    hints = [artist] if artist else hint_artists(song)
+    queries = []
+    for title in aliases(song, SONGS):
+        for name in hints[:3]: queries.append((f'recording:"{esc(title)}" AND artist:"{esc(name)}"', 0))
+        for page in range(pages): queries.append((f'recording:"{esc(title)}"', page * 100))
+    found, errors, success = {}, [], False
+    for query, offset in dict.fromkeys(queries):
+        if budget['left'] <= 0: break
+        data, err = mb('recording', {'query': query, 'limit': 100, 'offset': offset}, budget)
+        if err:
+            errors.append(err)
+            continue
+        success = True
+        for rec in data.get('recordings', []):
+            if rec.get('id') and norm(rec.get('title')) in titles and same_artist(rec, artist):
+                found[rec['id']] = rec
+        if artist and found: break
+        if offset > 0 and len(data.get('recordings', [])) < 100: break
+    result = list(found.values())
+    if result and not errors: putcache(key, result)
+    return result, errors, success
+
+def recordings_for(song, artist, budget, limit=3):
+    result, _, _ = recordings_for_detailed(song, artist, budget, pages=2 if limit > 1 else 1)
+    return result
 
 def rec_albums(rec):
     found = {}
     for r in rec.get('releases', []):
         g = r.get('release-group') or {}
         if g.get('id') and g.get('primary-type') in ('Album', 'EP') and not set(g.get('secondary-types', [])).intersection({'Live', 'Compilation', 'Soundtrack'}):
-            dt = g.get('first-release-date') or r.get('date') or ''
+            # Recording 搜尋中的 Release 日期不等於整張專輯的首次發行日期。
+            # 即使 release-group 未提供 first-release-date，也不可直接用 r['date'] 冒充。
+            dt = g.get('first-release-date') or ''
             candidate = {'id': g['id'], 'title': g.get('title') or r.get('title'), 'date': dt, 'type': g.get('primary-type')}
-            if g['id'] not in found or (dt and dt < (found[g['id']]['date'] or '9999')):
+            if g['id'] not in found or (dt and (not found[g['id']]['date'] or dt < found[g['id']]['date'])):
                 found[g['id']] = candidate
     return sorted(found.values(), key=lambda x: (x['date'] or '9999', x['type'] != 'Album'))
 
+def song_candidates(song, artist='', budget=None, pages=2):
+    budget = budget if budget is not None else {'left': 12}
+    records, errors, success = recordings_for_detailed(song, artist, budget, pages=pages)
+    hints = {norm(x) for x in ([artist] if artist else hint_artists(song))}
+    grouped = {}
+    for r in records:
+        singer = credit(r)
+        albums = rec_albums(r)
+        candidate = {'id': r['id'], 'song': r['title'], 'artist': singer, 'albums': albums,
+                     'date': r.get('first-release-date') or '', 'score': int(r.get('score') or 0),
+                     'hint': any(norm(n) in hints for n in [singer] + [p.get('name') or p.get('artist', {}).get('name', '') for p in r.get('artist-credit', []) if isinstance(p, dict)])}
+        key = (norm(candidate['song']), norm(candidate['artist']))
+        previous = grouped.get(key)
+        if previous is None or (candidate['hint'], bool(albums), bool(candidate['date']), candidate['score']) > (previous['hint'], bool(previous['albums']), bool(previous['date']), previous['score']):
+            grouped[key] = candidate
+    result = list(grouped.values())
+    result.sort(key=lambda x: (x['hint'], x['score'], bool(x['albums']), x['date']), reverse=True)
+    return result, errors, success
+
 
 def choose_song(song, artist, budget):
-    recs = recordings_for(song, artist, budget)
-    candidates = [{'song': r['title'], 'artist': credit(r), 'albums': rec_albums(r), 'score': r.get('score', 0)} for r in recs]
-    candidates.sort(key=lambda x: (not x['albums'], (x['albums'][0]['date'] or '9999') if x['albums'] else '9999', -x['score']))
-    unique = {}
-    for c in candidates:
-        if norm(c['artist']) not in unique: unique[norm(c['artist'])] = c
-    return list(unique.values())
+    items, _, _ = song_candidates(song, artist, budget)
+    return items
+
+
+def recent_song(items):
+    return sorted(items, key=lambda x: (bool(x['date']), x['date'], x['hint'], x['score']), reverse=True)
 
 
 def complete_album_date(album, artist, budget):
-    if not album or album.get('date') or budget['left'] <= 0: return album
-    if album.get('id'):
+    if not album: return None
+    # 最可靠的是 Release Group 的 first-release-date，而非某個 CD／數位版本日期。
+    if album.get('id') and budget['left'] > 0:
         data, err = mb('release-group/' + album['id'], {}, budget)
-        if not err and data and data.get('first-release-date'):
-            return {**album, 'date': data['first-release-date']}
+        if not err and data:
+            return {**album, 'date': data.get('first-release-date') or '', 'date_verified': bool(data.get('first-release-date'))}
+    if album.get('date'): return {**album, 'date_verified': False}
     if budget['left'] > 0:
         groups, err = groups_for(album['title'], artist, budget)
         exact = next((g for g in groups if norm(g['title']) == norm(album['title']) and g.get('first-release-date')), None)
-        if exact: return {**album, 'date': exact['first-release-date']}
-    return album
-
+        if exact: return {**album, 'date': exact['first-release-date'], 'date_verified': True}
+    return {**album, 'date': '', 'date_verified': False}
 
 def format_song_candidate(choice, budget):
     album = choice['albums'][0] if choice['albums'] else None
     return complete_album_date(album, choice['artist'], budget) if album else None
 
 
-def song_result(song, artist='', budget=None, buy=False):
-    budget = budget if budget is not None else {'left': 5}
-    matches = choose_song(song, artist, budget)
-    if not matches: return '暫時無法確認這首歌曲及所屬專輯。'
+def song_result(song, artist='', budget=None, buy=False, offset=0):
+    budget = budget if budget is not None else {'left': 12}
+    matches, errors, success = song_candidates(song, artist, budget, pages=min(6, max(2, offset // 10 + 2)))
+    if not matches:
+        return 'MusicBrainz 暫時無法正常回應，請稍後再試。' if errors and not success else '目前查不到可信的歌曲紀錄；不代表歌曲不存在。'
     if artist:
-        choice = matches[0]
-        album = format_song_candidate(choice, budget)
-        out = f"### {choice['song']}\n\n**歌手：** {choice['artist']}\n\n"
-        if album: out += f"**所屬專輯／EP：** {album['title']}（{album['date'] or '年份未知'}）"
-        else: out += '暫時無法確認正式專輯或 EP。'
-        if buy and album: out += '\n\n' + shops(album['title'], choice['artist'])
+        c = matches[0]
+        album = format_song_candidate(c, budget)
+        out = f"### {c['song']}\n\n**歌手：** {c['artist']}\n\n"
+        if c.get('date'): out += f"**歌曲首次發行：** {c['date']}\n\n"
+        out += f"**所屬專輯／EP：** {album['title']}（{album['date'] or '日期未知'}）" if album else '所屬專輯／EP：暫時無法確認'
+        if buy and album: out += '\n\n' + shops(album['title'], c['artist'])
         return out
-
-    out = f'### 「{song}」可能的歌曲\n\n'
-    for item in matches[:5]:
-        album = format_song_candidate(item, budget)
-        out += f"- **{item['song']} — {item['artist']}**：{album['title'] if album else '專輯待確認'}"
-        if album and album['date']: out += f"（{album['date']}）"
-        out += '\n'
-    if len(matches) == 1 and buy and matches[0]['albums']:
-        out += '\n' + shops(matches[0]['albums'][0]['title'], matches[0]['artist'])
+    offset = max(0, int(offset))
+    out = f'### 「{song}」的同名歌曲\n\n**近期作品（第 {offset+1}–{min(offset+10, len(matches))} 首，按發行日期排序）**\n\n'
+    for i, c in enumerate(recent_song(matches)[offset:offset+10], offset+1):
+        a = c['albums'][0] if c['albums'] else {}
+        out += f"{i}. **{c['song']}**\n   歌手：{c['artist']}\n   專輯／EP：{a.get('title') or '未確認'}\n   歌曲發行：{c['date'] or '未知'}\n\n"
+    if len(matches) > offset + 10: out += f'已取得 {len(matches)} 位不同歌手候選；可用 song_result("{song}", offset={offset + 10}) 查看下一批。\n\n'
+    elif len(matches) >= offset + 1: out += '目前已顯示全部已找到的候選；更多結果可能仍受 MusicBrainz 資料與請求額度限制。\n\n'
+    if errors: out += '*部分 MusicBrainz 請求失敗，結果可能未完整。*'
     return out
-
 
 def gemini(prompt):
     for i in range(2):
@@ -529,31 +584,31 @@ def gemini(prompt):
 
 
 def parse(text):
-    key = ('parse', norm(text))
+    key = ('parse-v271', norm(text))
     hit = getcache(key)
     if hit is not None: return hit
     prompt = f'''你是 AI Music Hunter 搜尋解析器，只回傳 JSON 物件。
 欄位 intent, song, album, artist, lyrics, search_query, medium, want_bonus。
-intent 只能是 song_lookup、lyrics_lookup、edition_lookup、bonus_lookup、purchase_lookup。
-詢問歌曲在哪張專輯：song_lookup。
-模糊歌詞找歌：lyrics_lookup。
-CD或黑膠版本：edition_lookup。
-專輯 Bonus Tracks 或比較多哪些歌：bonus_lookup。
-想購買、是否有貨、哪裡買：purchase_lookup。
-例如「有 Bonus Tracks 嗎」只用 bonus_lookup，不是 edition_lookup。
-只有歌名不能猜成專輯名稱。
-medium 只能是 CD、黑膠、兩者或空字串。使用者同時詢問 CD 和黑膠時一定輸出「兩者」。
-所有不確定的文字欄位填空字串，不要編造專輯／歌手。
-搜尋歌詞時可修正明顯拼字問題。
+intent 只能是 song_lookup、album_lookup、name_lookup、lyrics_lookup、edition_lookup、bonus_lookup、purchase_lookup。
+單獨一個名稱且不確定是歌還是專輯時，intent=name_lookup，search_query 放名稱，song 與 album 留空。
+使用者明確要求專輯資訊時，intent=album_lookup。
+明確詢問歌曲／發行日期／誰唱的，intent=song_lookup。
+專輯 Standard/Deluxe 或 CD/黑膠版本：edition_lookup。
+Bonus Tracks 或多了哪些歌：bonus_lookup。
+想購買、哪裡買：purchase_lookup。模糊歌詞找歌：lyrics_lookup。
+只有歌名不可猜成專輯名稱；沒有提供的歌手不可編造。
+medium 只能是 CD、黑膠、兩者或空字串。所有不確定文字欄位填空字串。
 使用者：{text}'''
     data = gemini(prompt)
-    intent = data.get('intent') or 'song_lookup'
-    if intent not in ('song_lookup', 'lyrics_lookup', 'edition_lookup', 'bonus_lookup', 'purchase_lookup'): intent = 'song_lookup'
+    intent = data.get('intent') or 'name_lookup'
+    if intent not in ('song_lookup', 'album_lookup', 'name_lookup', 'lyrics_lookup', 'edition_lookup', 'bonus_lookup', 'purchase_lookup'): intent = 'name_lookup'
     parsed = {k: str(data.get(k) or '').strip() for k in ('song', 'album', 'artist', 'lyrics', 'search_query')}
     parsed.update({'intent': intent, 'medium': detect_medium(text, data.get('medium')), 'want_bonus': intent == 'bonus_lookup' or data.get('want_bonus') is True})
+    if not any(parsed.get(x) for x in ('song', 'album', 'lyrics', 'search_query')) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\s'’+!&().-]{0,65}", text.strip()):
+        parsed['search_query'] = text.strip()
+        parsed['intent'] = 'name_lookup'
     putcache(key, parsed)
     return parsed
-
 
 def tavily_search(query):
     key = ('tavily', norm(query))
@@ -612,32 +667,75 @@ def lyrics_result(p):
     return out + f'[查看更多歌詞搜尋結果]({manual})'
 
 
+def album_candidates(name, artist='', budget=None):
+    budget = budget if budget is not None else {'left': 5}
+    query = f'releasegroup:"{esc(name)}"' + (f' AND artist:"{esc(artist)}"' if artist else '')
+    data, err = mb('release-group', {'query': query, 'limit': 100}, budget)
+    if err: return [], err
+    names = {norm(name)}
+    groups = [x for x in data.get('release-groups', []) if x.get('id') and norm(x.get('title')) in names and x.get('primary-type') in ('Album', 'EP') and same_artist(x, artist)]
+    seen = {}
+    for x in groups:
+        k = (norm(x['title']), norm(credit(x)))
+        if k not in seen: seen[k] = x
+    return list(seen.values()), None
+
+
+def album_overview(name, artist=''):
+    budget = {'left': 6}
+    matches, err = album_candidates(name, artist, budget)
+    if not matches:
+        return 'MusicBrainz 暫時無法回應，請稍後再試。' if err and ('HTTP' in err or '連線' in err) else '目前沒有可確認的同名專輯或 EP。'
+    if artist:
+        group = matches[0]
+        d = group.get('first-release-date') or '未知'
+        return f"### {group['title']}\n\n**歌手：** {credit(group)}\n\n**類型：** {group.get('primary-type') or '未註明'}\n\n**首次發行：** {d}\n\n[MusicBrainz 專輯資訊](https://musicbrainz.org/release-group/{group['id']})"
+    matches.sort(key=lambda x: x.get('first-release-date') or '', reverse=True)
+    out = f'### 「{name}」的同名專輯／EP\n\n**近期作品（最多 10 張）**\n\n'
+    for i, g in enumerate(matches[:10], 1):
+        out += f"{i}. **{g['title']}**\n   歌手：{credit(g)}\n   類型：{g.get('primary-type') or '未註明'}\n   首次發行：{g.get('first-release-date') or '未知'}\n\n"
+    if len(matches) > 10: out += '還有其他同名專輯候選。\n\n'
+    return out
+
+
+def name_result(name):
+    budget = {'left': 5}
+    records, rec_errors, rec_success = recordings_for_detailed(name, '', budget, pages=1)
+    albums, album_err = album_candidates(name, '', budget)
+    if records and albums:
+        song_list = song_result(name)
+        return f'「{name}」同時有歌曲與專輯類型的結果。\n\n以下先列出同名歌曲；若要查專輯，請輸入「{name} 專輯」。\n\n' + song_list
+    if albums: return album_overview(name)
+    if records: return song_result(name)
+    if rec_errors and not rec_success or album_err: return '音樂資料庫暫時無法完成搜尋，請稍後再試。'
+    return '目前沒有可確認的歌曲或專輯結果。'
+
+
 def search(text):
     if not text or not text.strip(): return '請輸入歌曲、歌詞、專輯或購買需求。', ''
-    key = ('answer-v246', norm(text))
+    key = ('answer-v271-recent-only-fixed', norm(text))
     hit = getcache(key)
     if hit is not None: return hit
     debug = ''
     try:
         p = parse(text)
-        debug = '**Gemini 解析資料**\n\n```json\n' + json.dumps(p, ensure_ascii=False, indent=2) + '\n```\n\n**注意：** MusicBrainz 可能遇到速率限制或資料缺漏。'
-        if p['intent'] == 'purchase_lookup':
+        debug = '**Gemini 解析資料**\n\n```json\n' + json.dumps(p, ensure_ascii=False, indent=2) + '\n```'
+        intent = p['intent']
+        if intent == 'purchase_lookup':
             if p['album']: output = purchase_result(p['album'], p['artist'], p['medium'])
             elif p['song']: output = song_result(p['song'], p['artist'], buy=True)
             else: output = '請提供專輯或歌曲名稱。'
-        elif p['intent'] in ('edition_lookup', 'bonus_lookup'):
+        elif intent in ('edition_lookup', 'bonus_lookup'):
             output = edition_result(p['album'], p['artist'], p['medium'], p['want_bonus']) if p['album'] else '請提供專輯名稱。'
-        elif p['intent'] == 'lyrics_lookup':
-            output = lyrics_result(p) if p['lyrics'] else '請提供歌詞片段。'
-        else:
-            output = song_result(p['song'], p['artist']) if p['song'] else '請提供歌曲名稱。'
-        if not any(s in output for s in ('暫時無法', '請求額度', 'HTTP 503')):
-            putcache(key, (output, debug))
+        elif intent == 'lyrics_lookup': output = lyrics_result(p) if p['lyrics'] else '請提供歌詞片段。'
+        elif intent == 'album_lookup': output = album_overview(p['album'] or p['search_query'], p['artist'])
+        elif intent == 'name_lookup': output = name_result(p['search_query'] or p['song'] or p['album'] or text.strip())
+        else: output = song_result(p['song'] or p['search_query'], p['artist']) if p['song'] or p['search_query'] else '請提供歌曲名稱。'
+        if not any(s in output for s in ('暫時無法', '暫時無法回應', '資料庫暫時', '額度已用完', 'HTTP 503', '請提供')): putcache(key, (output, debug))
         return output, debug
     except Exception as e:
         print('Search error:', repr(e))
-        return '搜尋時發生問題，請再試一次；若持續失敗，請查看 PowerShell 訊息。', debug
-
+        return '搜尋時發生問題，請稍後再試。', debug
 
 def save_flag(query, output, debug):
     if not query.strip() or not output.strip(): return '請先完成搜尋再儲存測試紀錄。'
