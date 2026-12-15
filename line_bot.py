@@ -109,9 +109,10 @@ def decode_artist(value):
     try: return base64.urlsafe_b64decode(value+'='*(-len(value)%4)).decode('utf-8')[:150]
     except Exception: return ''
 
-def track_button(rid,artist='',label='查看曲目列表'):
-    data=f'tracks|{rid}|{encode_artist(artist)}'
-    if len(data.encode())>300: data=f'tracks|{rid}'
+def track_button(rid,artist='',label='查看曲目列表',mode='c'):
+    # s/d = general Standard/Deluxe, c = explicitly selected collectible release.
+    data=f'tracks|{rid}|{encode_artist(artist)}|{mode}'
+    if len(data.encode())>300: data=f'tracks|{rid}||{mode}'
     return button(label,{'type':'postback','data':data,'displayText':'查看此版本曲目列表'},True)
 
 def image_url(kind,mbid):
@@ -168,7 +169,15 @@ def is_video(r): return bool(re.search(r'bonus videos?|music videos?|dvd|blu.?ra
 def is_special(r): return bool(re.search(r'sped.?up|slowed|reverb|instrumental|karaoke|isolated vocals|nightcore',release_info(r)))
 def is_deluxe(r): return bool(re.search(r'\bdeluxe\b|\bexpanded\b|special edition',release_info(r)))
 def is_anniversary(r): return bool(re.search(r'anniversary|ten years on|\b\d+(?:st|nd|rd|th)\b|remaster|reissue',release_info(r)))
-def release_rank(r): return (not r.get('official',False),not bool(set(r.get('media',[]))&{'CD','黑膠'}),bool(re.search(r'clean|dolby atmos|signed|exclusive|alternate cover',release_info(r))),r.get('count') or 0,r.get('date') or '9999')
+
+def locale_rank(r):
+    country=(r.get('country') or '').upper()
+    if country in ('US','GB','XW','XE','CA','AU'): return 0
+    if country=='JP' or re.search(r'[\u3040-\u30ff]',r.get('title','')): return 3
+    return 1
+
+def release_rank(r):
+    return (not r.get('official',False),locale_rank(r),bool(re.search(r'clean|dolby atmos|signed|exclusive|alternate cover',release_info(r))),not bool(set(r.get('media',[]))&{'CD','黑膠'}),r.get('count') or 0,r.get('date') or '9999')
 
 def main_versions(releases,truncated):
     valid=[r for r in releases if r.get('count',0)>0 and not is_video(r) and not is_special(r)]
@@ -232,8 +241,8 @@ def edition_messages(album,artist):
     name,singer=group['title'],credit(group)
     rows,base,ext=main_versions(releases,truncated)
     actions=[]
-    if base: actions.append(track_button(base['id'],singer,'一般版曲目'))
-    if ext: actions.append(track_button(ext['id'],singer,'Deluxe 曲目'))
+    if base: actions.append(track_button(base['id'],singer,'一般版曲目','s'))
+    if ext: actions.append(track_button(ext['id'],singer,'Deluxe 曲目','d'))
     actions.append(uri('專輯資料來源',f'https://musicbrainz.org/release-group/{group["id"]}'))
     first=album_card(name,singer,group['id'],group.get('first-release-date',''),rows,actions)
     chosen=collectibles(releases)
@@ -258,14 +267,62 @@ def bonus_card(result,album,artist,gid=''):
     rows.append(('資料說明','MusicBrainz 曲目差異不等於官方 Bonus Tracks 認證。'))
     return album_card(album,artist,gid,sections=rows,actions=[uri('專輯資料來源',f'https://musicbrainz.org/release-group/{gid}')])
 
-def tracklist_result(rid,artist_hint=''):
-    data,err=mb('release/'+rid,{'inc':'recordings'},{'left':4})
+def release_tracks(data):
+    return [t.get('title') or (t.get('recording') or {}).get('title') or '' for m in data.get('media',[]) for t in m.get('tracks',[])]
+
+def japanese_ratio(titles):
+    good=[x for x in titles if x]
+    return sum(bool(re.search(r'[\u3040-\u30ff]',x)) for x in good)/len(good) if good else 0
+
+def prefer_original_language(data,rid,budget):
+    # Only general Standard/Deluxe buttons request language normalization.
+    # A specifically chosen Japanese collectible must keep its original tracklist.
+    existing=release_tracks(data)
+    if not existing or japanese_ratio(existing)<0.5: return data,rid,False
+    group=data.get('release-group') or {}
+    gid=group.get('id','')
+    group_title=group.get('title') or ''
+    # Do not change genuinely Japanese-language albums merely because Katakana occurs.
+    if not gid or not re.search(r'[A-Za-z]{3}',group_title): return data,rid,False
+    listing,err=mb('release',{'release-group':gid,'inc':'media','limit':100},budget)
+    if err or not listing: return data,rid,False
+    count=len(existing)
+    candidates=[]
+    for r in listing.get('releases',[]):
+        if not r.get('id') or r['id']==rid: continue
+        media=r.get('media',[]) or []
+        n=sum(x.get('track-count') or 0 for x in media)
+        if n!=count: continue
+        country=(r.get('country') or '').upper()
+        preferred=0 if country in ('US','GB','XW','XE','CA','AU') else 1 if country not in ('JP',) else 3
+        if re.search(r'[\u3040-\u30ff]',r.get('title','')): preferred+=2
+        candidates.append((preferred,not (r.get('status')=='Official'),r.get('date') or '9999',r['id']))
+    for _,_,_,candidate_id in sorted(candidates)[:5]:
+        if budget['left']<=0: break
+        other,e=mb('release/'+candidate_id,{'inc':'recordings'},budget)
+        if e or not other: continue
+        titles=release_tracks(other)
+        if len(titles)==count and japanese_ratio(titles)<0.2:
+            return other,candidate_id,True
+    return data,rid,False
+
+def tracklist_result(rid,artist_hint='',mode='c'):
+    budget={'left':10 if mode in ('s','d') else 4}
+    data,err=mb('release/'+rid,{'inc':'recordings'},budget)
     if err or not data: return None
+    selected_id=rid; switched=False
+    if mode in ('s','d'): data,selected_id,switched=prefer_original_language(data,rid,budget)
     title=data.get('title') or '所選發行版本'
+    group=data.get('release-group') or {}
+    if switched and group.get('title'): title=group['title']
     artist=credit(data)
     if artist=='未知歌手': artist=artist_hint or '歌手未註明'
     media=data.get('media') or []
-    lines=[f'🎵 {title}',artist,'']; total=0
+    lines=[f'🎵 {title}',artist,'']
+    if switched: lines.append('已優先使用相同專輯、相同曲目數的英文曲目版本。\n')
+    elif mode in ('s','d') and japanese_ratio(release_tracks(data))>=0.5:
+        lines.append('目前未能確認對應的英文曲目版本，以下保留資料庫原始曲名。\n')
+    total=0
     for i,m in enumerate(media,1):
         tracks=m.get('tracks') or []
         if not tracks: continue
@@ -278,7 +335,7 @@ def tracklist_result(rid,artist_hint=''):
         lines.append('')
     if not total: return [TextMessage(text=f'🎵 {title}\n\n目前沒有可讀取的曲目。')]
     lines.append(f'總計 {total} 首（依 MusicBrainz 發行紀錄）')
-    source=flex({'type':'bubble','size':'kilo','body':{'type':'box','layout':'vertical','contents':[node('曲目資料來源',True,'sm'),node(title,False,'xs','#777777')]},'footer':{'type':'box','layout':'vertical','contents':[uri('查看發行紀錄',f'https://musicbrainz.org/release/{rid}',True)]}},f'{title}｜曲目資料來源')
+    source=flex({'type':'bubble','size':'kilo','body':{'type':'box','layout':'vertical','contents':[node('曲目資料來源',True,'sm'),node(title,False,'xs','#777777')]},'footer':{'type':'box','layout':'vertical','contents':[uri('查看發行紀錄',f'https://musicbrainz.org/release/{selected_id}',True)]}},f'{title}｜曲目資料來源')
     return text_messages('\n'.join(lines))+[source]
 
 def purchase_card(uid,album,artist,edition=''):
@@ -494,14 +551,14 @@ def process(uid,raw):
         try: push(uid,text_messages('搜尋暫時發生問題，請稍後再試。'))
         except Exception: app.logger.exception('傳送錯誤訊息失敗')
 
-def process_track(uid,rid,artist):
+def process_track(uid,rid,artist,mode='c'):
     try:
-        result=tracklist_result(rid,artist)
+        result=tracklist_result(rid,artist,mode)
         push(uid,result if result else text_messages('MusicBrainz 暫時無法取得曲目列表，請稍後再試。'))
     except Exception: app.logger.exception('曲目列表查詢失敗')
 
 @app.route('/',methods=['GET'])
-def home(): return 'Music Hunter LINE Bot V2.7.2 is running!'
+def home(): return 'Music Hunter LINE Bot V2.7.2.1 is running!'
 
 @app.route('/no-cover.png',methods=['GET'])
 def no_cover():
@@ -531,9 +588,9 @@ def on_postback(event):
     if not accept_event(event): return
     uid=getattr(event.source,'user_id',None)
     data=getattr(event.postback,'data','') or ''
-    match=re.fullmatch(r'tracks\|([0-9a-fA-F-]{36})(?:\|([A-Za-z0-9_-]*))?',data)
+    match=re.fullmatch(r'tracks\|([0-9a-fA-F-]{36})(?:\|([A-Za-z0-9_-]*))?(?:\|([scd]))?',data)
     if not uid or not match: return
     reply(event.reply_token,'🎵 正在讀取此版本的曲目列表…')
-    enqueue(uid,'track',(match.group(1),decode_artist(match.group(2) or '')))
+    enqueue(uid,'track',(match.group(1),decode_artist(match.group(2) or ''),match.group(3) or 'c'))
 
 if __name__=='__main__': app.run(host='0.0.0.0',port=int(os.getenv('PORT',5000)))
