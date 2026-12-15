@@ -12,13 +12,15 @@ from linebot.v3.messaging import Configuration, ApiClient, MessagingApi, ReplyMe
 from app import search as music_search, parse as music_parse, album_context, bonus_result, norm, credit, mb, gemini as music_gemini, tavily_search, choose_song, format_song_candidate
 
 load_dotenv()
-SECRET, TOKEN = os.getenv('LINE_CHANNEL_SECRET'), os.getenv('LINE_CHANNEL_ACCESS_TOKEN')
+SECRET = os.getenv('LINE_CHANNEL_SECRET')
+TOKEN = os.getenv('LINE_CHANNEL_ACCESS_TOKEN')
 BASE_URL = (os.getenv('MUSIC_HUNTER_BASE_URL') or os.getenv('RENDER_EXTERNAL_URL') or '').rstrip('/')
 COVER_FILE = Path(__file__).resolve().parent / 'no_cover.png'
 if not SECRET or not TOKEN: raise ValueError('缺少 LINE_CHANNEL_SECRET 或 LINE_CHANNEL_ACCESS_TOKEN')
 
 app = Flask(__name__)
-handler, config = WebhookHandler(SECRET), Configuration(access_token=TOKEN)
+handler = WebhookHandler(SECRET)
+config = Configuration(access_token=TOKEN)
 http = requests.Session()
 state, state_lock = {}, threading.Lock()
 image_cache, image_lock = {}, threading.Lock()
@@ -35,7 +37,7 @@ def accept_event(event):
             if now-ts > 21600: seen_events.pop(key, None)
         if eid in seen_events: return False
         seen_events[eid] = now
-        return True
+    return True
 
 
 def reply(token, text):
@@ -62,8 +64,7 @@ def enqueue(uid, kind, data):
 
 def worker(uid, q):
     while True:
-        try:
-            kind, data = q.get(timeout=90)
+        try: kind, data = q.get(timeout=90)
         except queue.Empty:
             with queue_lock:
                 if q.empty() and queues.get(uid) is q:
@@ -94,7 +95,7 @@ def get_state(uid):
 
 
 def is_purchase(text):
-    return bool(re.search(r'購買|哪裡買|哪買|買到|買得到|買這張|買那張|買cd|買黑膠|入手|purchase|where to buy|buy\b', text, re.I))
+    return bool(re.search(r'購買|哪裡買|哪買|買到|買得到|入手|purchase|where to buy|\bbuy\b', text, re.I))
 
 
 def is_edition(text):
@@ -116,20 +117,18 @@ def context_target(raw, parsed, uid):
     artist, album = (parsed.get('artist') or '').strip(), (parsed.get('album') or '').strip()
     if not s or explicit_other_artist(raw, s.get('artist','')): return artist, album, False
 
-    previous_album, previous_artist = s.get('album',''), s.get('artist','')
-    previous_norm, current_norm = norm(previous_album), norm(raw)
-    mentions_album = bool(previous_norm and len(previous_norm)>=5 and (previous_norm in current_norm or (previous_norm.endswith('s') and previous_norm[:-1] in current_norm)))
+    old_album, old_artist = s.get('album',''), s.get('artist','')
+    previous, current = norm(old_album), norm(raw)
+    mentioned = bool(previous and len(previous)>=5 and (previous in current or (previous.endswith('s') and previous[:-1] in current)))
     refer = has_reference(raw) or (len(raw.strip())<=18 and raw.strip().startswith(('那','這')) and (is_purchase(raw) or is_edition(raw)))
+    if not (refer or mentioned): return artist, album, False
+    if artist and old_artist and norm(artist)!=norm(old_artist): return artist, album, False
 
-    if not (refer or mentions_album): return artist, album, False
-    if artist and previous_artist and norm(artist) != norm(previous_artist): return artist, album, False
-
-    if album and previous_album:
+    if album and old_album:
         supplied = norm(album)
-        equal = supplied == previous_norm or (previous_norm.endswith('s') and supplied == previous_norm[:-1])
-        if not equal and supplied not in ('上述', '這張', '那張', '這個', '那個'): return artist, album, False
-
-    return previous_artist or artist, previous_album or album, bool(previous_album)
+        equal = supplied==previous or (previous.endswith('s') and supplied==previous[:-1])
+        if not equal and supplied not in ('上述','這張','那張','這個','那個'): return artist, album, False
+    return old_artist or artist, old_album or album, bool(old_album)
 
 
 def add_context(raw, uid):
@@ -189,9 +188,9 @@ def image_url(kind, mbid):
 
 
 def node(text,bold=False,size='sm',color='#555555',max_lines=None):
-    result={'type':'text','text':str(text)[:2000],'wrap':True,'size':size,'weight':'bold' if bold else 'regular','color':color}
-    if max_lines: result['maxLines']=max_lines
-    return result
+    obj={'type':'text','text':str(text)[:2000],'wrap':True,'size':size,'weight':'bold' if bold else 'regular','color':color}
+    if max_lines: obj['maxLines']=max_lines
+    return obj
 
 
 def button(label,action,primary=False):
@@ -207,10 +206,8 @@ def encode_artist(artist):
 
 
 def decode_artist(value):
-    try:
-        return base64.urlsafe_b64decode(value+'='*(-len(value)%4)).decode('utf-8')[:150]
-    except Exception:
-        return ''
+    try: return base64.urlsafe_b64decode(value+'='*(-len(value)%4)).decode('utf-8')[:150]
+    except Exception: return ''
 
 
 def track_button(rid,artist='',label='查看曲目列表'):
@@ -233,33 +230,44 @@ def album_card(title,artist='',gid='',date='',sections=None,actions=None,compact
     image,real=image_url('release-group',gid)
 
     if compact:
-        details=[node(title,True,'lg','#202020',2),node(artist,False,'sm','#777777',2)]
+        details=[node(title,True,'md','#202020'),node(artist,False,'sm','#777777')]
         if date: details.append(node(date,False,'xs','#888888'))
-        for heading,detail in (sections or []):
-            details.append(node(f'{heading}：{detail}',False,'sm','#444444',2))
 
+        header_text={'type':'box','layout':'vertical','flex':1,'spacing':'xs','contents':details}
         if image:
-            picture={'type':'image','url':image,'size':'full','aspectRatio':'1:1','aspectMode':'cover'}
-            left={'type':'box','layout':'vertical','width':'100px','contents':[picture]}
-            content=[{'type':'box','layout':'horizontal','spacing':'md','alignItems':'center','contents':[left,{'type':'box','layout':'vertical','flex':1,'spacing':'xs','contents':details}]}]
+            thumb={'type':'image','url':image,'size':'full','aspectRatio':'1:1','aspectMode':'cover'}
+            picture={'type':'box','layout':'vertical','width':'90px','contents':[thumb]}
+            header={'type':'box','layout':'horizontal','spacing':'md','alignItems':'center','contents':[picture,header_text]}
         else:
-            content=details
+            header=header_text
+
+        contents=[header]
+        if image and not real: contents.append(node('NO COVER · 非實際專輯封面',False,'xxs','#888888'))
+        if sections:
+            contents.append({'type':'separator','margin':'md'})
+            for heading,detail in sections:
+                contents.append(node(heading,True,'sm','#344C70'))
+                contents.append(node(detail,False,'sm','#555555'))
     else:
-        content=[node(title,True,'xl','#202020')]
-        if artist or date:
-            content.append(node(artist+((' · '+date) if date else ''),False,'sm','#777777'))
+        contents=[node(title,True,'xl','#202020')]
+        if artist or date: contents.append(node(artist+((' · '+date) if date else ''),False,'sm','#777777'))
         for heading,detail in (sections or []):
-            content.extend([{'type':'separator','margin':'md'},node(heading,True,'sm','#303030'),node(detail)])
+            contents.extend([{'type':'separator','margin':'md'},node(heading,True,'sm','#303030'),node(detail)])
+        if image and not real: contents.append(node('NO COVER · 非實際專輯封面',False,'xxs','#888888'))
 
-    if image and not real:
-        content.append(node('NO COVER · 非實際專輯封面',False,'xxs','#888888'))
-
-    bubble={'type':'bubble','size':'mega','body':{'type':'box','layout':'vertical','spacing':'sm','contents':content}}
+    bubble={'type':'bubble','size':'mega','body':{'type':'box','layout':'vertical','spacing':'sm','contents':contents}}
     if image and not compact:
         bubble['hero']={'type':'image','url':image,'size':'full','aspectRatio':'1:1','aspectMode':'cover'}
-    if actions:
-        bubble['footer']={'type':'box','layout':'vertical','spacing':'xs','contents':actions[:4]}
+    if actions: bubble['footer']={'type':'box','layout':'vertical','spacing':'xs','contents':actions[:4]}
     return flex(bubble,f'Music Hunter｜{title} — {artist}')
+
+
+def status_card(title,description,detail=''):
+    contents=[node(title,True,'md','#303030'),node(description,False,'sm','#555555')]
+    if detail:
+        contents.append({'type':'separator','margin':'md'})
+        contents.append(node(detail,False,'sm','#777777'))
+    return flex({'type':'bubble','size':'mega','body':{'type':'box','layout':'vertical','spacing':'md','contents':contents}},f'Music Hunter｜{title}')
 
 
 def fetch_album(album,artist,editions=True):
@@ -307,6 +315,7 @@ def main_versions(releases,related,truncated):
     deluxe=[r for r in valid if is_deluxe(r) and (not count or r['count']>count)]
     ext=sorted(deluxe,key=release_rank)[0] if deluxe else None
     rows=[('Standard',f'{count} 首' if base else '未確認'),('Deluxe',f'{ext["count"]} 首' if ext else '未確認')]
+    if truncated: rows.append(('資料提醒','部分版本紀錄可能尚未完整讀取。'))
     return rows,base,ext
 
 
@@ -315,10 +324,8 @@ def collectible_type(r):
     media=set(r.get('media',[]))
     if '黑膠' in media:
         kind='彩膠' if re.search(r'colored|coloured|color|colour|purple|pink|blue|green|red|clear|splatter|marble|彩膠',text) else '黑膠'
-    elif 'CD' in media:
-        kind='CD'
-    else:
-        return None
+    elif 'CD' in media: kind='CD'
+    else: return None
 
     tags=[]
     if re.search(r'signed|autograph|簽名',text): tags.append('簽名')
@@ -339,27 +346,20 @@ def collectibles(releases,limit=5):
         kind,tags=classified
         score=len(tags)*2+sum({'簽名':4,'限定通路':3,'特殊封面':4,'特殊配色':4,'Deluxe':2}.get(t,0) for t in tags)
         entries.append((score,r,kind,tags))
-
     entries.sort(key=lambda x:(-x[0],not x[1].get('official',False),x[1].get('date') or '9999'))
     chosen,seen=[],set()
-
     for medium in ('CD','黑膠'):
         for item in entries:
             r=item[1]
             key=(medium,norm(r.get('title')),norm(r.get('note')))
             if medium in r.get('media',set()) and key not in seen:
-                chosen.append(item)
-                seen.add(key)
-                break
-
+                chosen.append(item); seen.add(key); break
     for item in entries:
         if len(chosen)>=limit: break
         r=item[1]
         medium='黑膠' if '黑膠' in r.get('media',set()) else 'CD'
         key=(medium,norm(r.get('title')),norm(r.get('note')))
-        if key not in seen:
-            chosen.append(item)
-            seen.add(key)
+        if key not in seen: chosen.append(item); seen.add(key)
     return chosen[:limit]
 
 
@@ -367,28 +367,25 @@ def collectible_bubble(item,artist,album):
     _,r,kind,tags=item
     image,real=image_url('release',r['id'])
     title=r.get('title') or album
-
     details=[
         node(kind+' · '+' · '.join(tags[:2]),True,'xs','#344C70',2),
-        node(title,True,'md','#202020',2),
-        node(r.get('note') or '一般發行版本',False,'xs','#777777',2),
+        node(title,True,'md','#202020',3),
+        node(r.get('note') or '一般發行版本',False,'xs','#777777',3),
         node(f'{r.get("count") or "?"} 首 · {r.get("country") or "地區未註明"} · {(r.get("date") or "日期未知")[:4]}',False,'xs','#555555',2)
     ]
 
     if image:
         thumb={'type':'image','url':image,'size':'full','aspectRatio':'1:1','aspectMode':'cover'}
-        cover={'type':'box','layout':'vertical','width':'82px','contents':[thumb]}
-        header={'type':'box','layout':'horizontal','spacing':'sm','alignItems':'center','contents':[cover,{'type':'box','layout':'vertical','flex':1,'spacing':'xs','contents':details}]}
+        picture={'type':'box','layout':'vertical','width':'82px','contents':[thumb]}
+        header={'type':'box','layout':'horizontal','spacing':'sm','alignItems':'center','contents':[picture,{'type':'box','layout':'vertical','flex':1,'spacing':'xs','contents':details}]}
     else:
         header={'type':'box','layout':'vertical','spacing':'xs','contents':details}
 
-    content=[header]
-    if image and not real:
-        content.append(node('NO COVER · 非實際商品封面',False,'xxs','#888888',1))
-
+    contents=[header]
+    if image and not real: contents.append(node('NO COVER · 非實際商品封面',False,'xxs','#888888'))
     return {
         'type':'bubble','size':'kilo',
-        'body':{'type':'box','layout':'vertical','spacing':'sm','contents':content},
+        'body':{'type':'box','layout':'vertical','spacing':'sm','contents':contents},
         'footer':{'type':'box','layout':'vertical','spacing':'xs','contents':[
             track_button(r['id'],artist),
             uri('查看發行紀錄',f'https://musicbrainz.org/release/{r["id"]}')
@@ -399,26 +396,17 @@ def collectible_bubble(item,artist,album):
 def edition_messages(album,artist):
     group,releases,related,err,truncated=fetch_album(album,artist)
     if not group or err: return None,err or '找不到符合的專輯'
-
     title,singer,date=group['title'],credit(group),group.get('first-release-date','')
     rows,base,ext=main_versions(releases,related,truncated)
     actions=[]
-
     if base: actions.append(track_button(base['id'],singer,'一般版曲目'))
     if ext: actions.append(track_button(ext['id'],singer,'Deluxe 曲目'))
     actions.append(uri('專輯資料來源',f'https://musicbrainz.org/release-group/{group["id"]}'))
-
     overview=album_card(title,singer,group['id'],date,rows,actions,compact=True)
-    selected=collectibles(releases)
-
-    if selected:
-        collection=flex({'type':'carousel','contents':[collectible_bubble(x,singer,title) for x in selected]},f'{title}｜實體收藏版本')
-    else:
-        collection=album_card('實體收藏版本',singer,sections=[('查詢結果','目前缺少可比較的 CD／黑膠發行紀錄。')],compact=True)
-
+    chosen=collectibles(releases)
+    collection=flex({'type':'carousel','contents':[collectible_bubble(x,singer,title) for x in chosen]},f'{title}｜實體收藏版本') if chosen else status_card('實體收藏版本','目前缺少可比較的 CD／黑膠發行紀錄。')
     output=[overview,collection]
-    if truncated:
-        output.append(TextMessage(text='提醒：本次只取得部分 MusicBrainz 發行紀錄。'))
+    if truncated: output.append(TextMessage(text='提醒：本次只取得部分 MusicBrainz 發行紀錄。'))
     return output,None
 
 
@@ -427,10 +415,8 @@ def bonus_card(result,album,artist,gid=''):
     def field(pattern):
         match=re.search(pattern,text,re.M|re.I)
         return match.group(1).strip() if match else ''
-
     base,extended=field(r'^原版\s*[：:]\s*(.+)$'),field(r'^比較版本\s*[：:]\s*(.+)$')
     rows=[]
-
     if base and extended:
         x=re.search(r'[（(]\s*(\d+)\s*首',base)
         y=re.search(r'[（(]\s*(\d+)\s*首',extended)
@@ -443,13 +429,8 @@ def bonus_card(result,album,artist,gid=''):
                 value=field(pattern)
                 if value:
                     rows.append((heading,'\n'.join('• '+t.strip() for t in re.split(r'\s*[、·•]\s*',value) if t.strip())))
-
     if not rows:
-        if '目前未找到可信' in text or '未確認有全新歌曲' in text:
-            rows=[('查詢結果','目前尚無法可靠確認新增歌曲的版本。'),('提醒','不代表官方從未推出其他版本。')]
-        else:
-            rows=[('查詢狀態','目前無法完整比較兩個發行版本的曲目。'),('提醒','這不是「沒有 Bonus Tracks」的結論。')]
-
+        rows=[('查詢結果','目前尚無法可靠確認新增歌曲的版本。'),('提醒','不代表官方從未推出其他版本。')] if '目前未找到可信' in text or '未確認有全新歌曲' in text else [('查詢狀態','目前無法完整比較兩個發行版本的曲目。'),('提醒','這不是「沒有 Bonus Tracks」的結論。')]
     rows.append(('資料說明','MusicBrainz 版本曲目差異，不等於官方 Bonus Tracks 認證。'))
     actions=[uri('專輯資料來源',f'https://musicbrainz.org/release-group/{gid}')] if gid else None
     return album_card(album,artist,gid,sections=rows,actions=actions)
@@ -461,9 +442,7 @@ def context_from_result(p,result):
     m=re.search(r'(?m)^所屬專輯／EP\s*[：:]\s*([^（\n]+)',text)
     if m: album=m.group(1).strip()
     m=re.search(r'(?m)^\s*•\s*.+?\s+[—–]\s+(.+?)\s*[：:]\s*([^（\n]+)',text)
-    if m:
-        artist=artist or m.group(1).strip()
-        album=album or m.group(2).strip()
+    if m: artist=artist or m.group(1).strip(); album=album or m.group(2).strip()
     m=re.search(r'(?m)^歌手\s*[：:]\s*([^\n·]+)',text)
     if m: artist=m.group(1).strip()
     return artist,album,song
@@ -474,11 +453,9 @@ def lyrics_search(raw,p):
     if not lyrics:
         words=re.findall(r"[A-Za-z][A-Za-z'’+-]*",raw)
         lyrics=' '.join(words) if len(words)>=4 else raw
-
     lyrics=lyrics[:260]
     words=re.findall(r"[A-Za-z][A-Za-z'’+-]*",lyrics)
     queries=[f'"{lyrics}" lyrics']
-
     if len(words)>=5:
         queries.append(f'"{" ".join(words[-min(6,len(words)):])}" song lyrics')
         keywords=' '.join(w for w in words if len(w)>3)[-100:]
@@ -486,10 +463,8 @@ def lyrics_search(raw,p):
 
     sources,seen=[],set()
     for query in dict.fromkeys(queries[:3]):
-        try:
-            results=tavily_search(query)
-        except Exception:
-            results=[]
+        try: results=tavily_search(query)
+        except Exception: results=[]
         for item in results:
             url=item.get('url','')
             if url.startswith('https://') and url not in seen:
@@ -510,7 +485,6 @@ def lyrics_search(raw,p):
             song,artist=str(c.get('song') or '').strip(),str(c.get('artist') or '').strip()
             verified=[sources[i-1] for i in (c.get('source_indices') or []) if type(i)==int and 1<=i<=len(sources)]
             if not song or not artist or not verified: continue
-
             evidence=norm(' '.join(s['title']+' '+s['snippet'] for s in verified))
             if norm(song) not in evidence and norm(artist) not in evidence: continue
 
@@ -537,20 +511,17 @@ def lyrics_search(raw,p):
 def tracklist_result(rid,artist_hint=''):
     data,err=mb('release/'+rid,{'inc':'recordings'},{'left':4})
     if err or not data: return None
-
     title=data.get('title') or '所選發行版本'
     artist=credit(data)
     if artist=='未知歌手': artist=artist_hint or '歌手未註明'
     media=data.get('media') or []
     contents=[f'🎵 {title}',artist,'']
     total=0
-
     for i,medium in enumerate(media,1):
         tracks=medium.get('tracks') or []
         if not tracks: continue
         fmt=medium.get('format') or '媒介未註明'
         contents.append(f'【Disc {i} · {fmt}】' if len(media)>1 else f'【曲目列表 · {fmt}】')
-
         for j,track in enumerate(tracks,1):
             name=track.get('title') or (track.get('recording') or {}).get('title') or '曲目名稱未註明'
             number=str(track.get('number') or '')
@@ -558,30 +529,22 @@ def tracklist_result(rid,artist_hint=''):
             contents.append(f'{prefix}. {name}')
             total+=1
         contents.append('')
-
-    if not total:
-        return [TextMessage(text=f'🎵 {title}\n\n目前沒有可讀取的曲目。')]
-
+    if not total: return [TextMessage(text=f'🎵 {title}\n\n目前沒有可讀取的曲目。')]
     contents.append(f'總計 {total} 首（依 MusicBrainz 發行紀錄）')
     source=flex({
         'type':'bubble','size':'kilo',
         'body':{'type':'box','layout':'vertical','contents':[node('曲目資料來源',True,'sm'),node(title,False,'xs','#777777')]},
         'footer':{'type':'box','layout':'vertical','contents':[uri('查看發行紀錄',f'https://musicbrainz.org/release/{rid}',True)]}
     },f'{title}｜曲目資料來源')
-
     return text_messages('\n'.join(contents))+[source]
 
 
 def temporary_message(uid,album='',artist=''):
-    push(uid,[album_card(album or 'Music Hunter',artist,sections=[
-        ('資料暫時無法取得','MusicBrainz 目前沒有正常回應，不代表專輯不存在。'),
-        ('建議','稍後重新查詢。')
-    ],compact=True)])
+    push(uid,[status_card('資料暫時無法取得','MusicBrainz 目前沒有正常回應，這不代表專輯不存在。',f'{artist} · {album}\n可以稍後重新查詢。')])
 
 
-def purchase_card_for(uid, album, artist, edition=''):
+def purchase_card_for(uid,album,artist,edition=''):
     group,_,_,err,_=fetch_album(album,artist,False)
-
     if not group:
         if err and any(x in err for x in ('HTTP ','連線','額度')):
             temporary_message(uid,album,artist)
@@ -589,23 +552,22 @@ def purchase_card_for(uid, album, artist, edition=''):
             push(uid,text_messages(f'目前找不到《{album}》的可靠專輯資料，請確認歌手或專輯名稱。'))
         return
 
-    actual_artist=credit(group) or artist
-    name=group['title']
-    rows=[('購買提醒','以下為商店搜尋連結，尚未確認商品的版本、價格或庫存。')]
-    if edition: rows.insert(0,('想找的版本',edition))
-
+    singer=credit(group) or artist
+    title=group['title']
+    rows=[]
+    if edition: rows.append(('想找的版本',edition))
+    rows.append(('購買提醒','以下按鈕會開啟商店搜尋結果，尚未確認特定商品的版本、價格或庫存。'))
     actions=[
-        uri('五大唱片',shop_url(name,actual_artist,'5music',edition),True),
-        uri('蝦皮搜尋',shop_url(name,actual_artist,'shopee',edition)),
+        uri('五大唱片',shop_url(title,singer,'5music',edition),True),
+        uri('蝦皮搜尋',shop_url(title,singer,'shopee',edition)),
         uri('專輯資料來源',f'https://musicbrainz.org/release-group/{group["id"]}')
     ]
-    push(uid,[album_card(name,actual_artist,group['id'],group.get('first-release-date',''),rows,actions,compact=True)])
-    save_state(uid,actual_artist,name,reset=True)
+    push(uid,[album_card(title,singer,group['id'],group.get('first-release-date',''),rows,actions,compact=True)])
+    save_state(uid,singer,title,reset=True)
 
 
 def process(uid,raw):
     try:
-        # 先判斷這一輪想做的事，再決定是否使用上一輪已確認的專輯。
         parsed=music_parse(raw)
         intent=parsed.get('intent','')
         artist,album,from_context=context_target(raw,parsed,uid)
@@ -619,9 +581,9 @@ def process(uid,raw):
             return
 
         if (is_edition(raw) or intent=='edition_lookup') and album:
-            results,err=edition_messages(album,artist)
-            if results:
-                push(uid,results)
+            result,err=edition_messages(album,artist)
+            if result:
+                push(uid,result)
                 save_state(uid,artist,album,reset=True)
                 return
             if err and any(x in err for x in ('HTTP ','連線','額度')):
@@ -629,9 +591,7 @@ def process(uid,raw):
                 return
 
         query=add_context(raw,uid)
-        if from_context:
-            query=f'{raw}\n已確認專輯：{album}；歌手：{artist}。'
-
+        if from_context: query=f'{raw}\n已確認專輯：{album}；歌手：{artist}。'
         parsed=music_parse(query)
         intent=parsed.get('intent','')
         english=len(re.findall(r"[A-Za-z][A-Za-z'’+-]*",raw))
@@ -644,14 +604,12 @@ def process(uid,raw):
 
         if intent=='bonus_lookup' and parsed.get('album'):
             group,releases,related,err,truncated=fetch_album(parsed['album'],parsed.get('artist',''))
-
             if not group or err:
                 if err and any(x in err for x in ('HTTP ','連線','額度')):
                     temporary_message(uid,parsed['album'],parsed.get('artist',''))
                 else:
                     push(uid,text_messages('目前無法確認這張專輯，請檢查專輯和歌手名稱。'))
                 return
-
             result=bonus_result(group,releases,related,{'left':12})
             push(uid,[bonus_card(result,group['title'],credit(group),group['id'])])
             save_state(uid,credit(group),group['title'],reset=True)
@@ -659,18 +617,14 @@ def process(uid,raw):
 
         answer,debug=music_search(query)
         a,al,s=context_from_result(parsed,answer)
-
         if not any(x in answer for x in ('找不到專輯','暫時無法確認','請提供專輯','請提供歌曲','搜尋時發生問題','HTTP 503')) and (al or s):
             save_state(uid,a,al,s,reset=True)
-
         push(uid,text_messages('🎵 Music Hunter\n\n'+clean_text(answer)))
 
     except Exception:
         app.logger.exception('搜尋失敗')
-        try:
-            push(uid,[TextMessage(text='搜尋暫時發生問題，請稍後再試。')])
-        except Exception:
-            app.logger.exception('錯誤訊息發送失敗')
+        try: push(uid,[TextMessage(text='搜尋暫時發生問題，請稍後再試。')])
+        except Exception: app.logger.exception('錯誤訊息發送失敗')
 
 
 def process_track(uid,rid,artist):
@@ -683,7 +637,7 @@ def process_track(uid,rid,artist):
 
 @app.route('/',methods=['GET'])
 def home():
-    return 'Music Hunter LINE Bot V2.6.4 is running!'
+    return 'Music Hunter LINE Bot V2.6.4 Layout Fix is running!'
 
 
 @app.route('/no-cover.png',methods=['GET'])
@@ -694,10 +648,8 @@ def no_cover():
 
 @app.route('/callback',methods=['POST'])
 def callback():
-    try:
-        handler.handle(request.get_data(as_text=True),request.headers.get('X-Line-Signature',''))
-    except InvalidSignatureError:
-        abort(400)
+    try: handler.handle(request.get_data(as_text=True),request.headers.get('X-Line-Signature',''))
+    except InvalidSignatureError: abort(400)
     return 'OK',200
 
 
@@ -708,11 +660,9 @@ def on_message(event):
     if not raw: return
     uid=getattr(event.source,'user_id',None)
     if not uid: return
-
     if norm(raw) in ('help','幫助','使用說明'):
         reply(event.reply_token,'🎵 Music Hunter\n\n• 查詢歌曲所屬專輯\n• 比較 Standard、Deluxe\n• 左右滑動收藏版本卡片\n• 點擊查看曲目列表\n• 輸入模糊歌詞找歌')
         return
-
     reply(event.reply_token,'🎵 Music Hunter\n正在搜尋音樂資料，完成後會傳送結果。')
     enqueue(uid,'message',raw)
 
@@ -724,7 +674,6 @@ def on_postback(event):
     data=getattr(event.postback,'data','') or ''
     match=re.fullmatch(r'tracks\|([0-9a-fA-F-]{36})(?:\|([A-Za-z0-9_-]*))?',data)
     if not uid or not match: return
-
     reply(event.reply_token,'🎵 正在讀取此版本的曲目列表…')
     enqueue(uid,'track',(match.group(1),decode_artist(match.group(2) or '')))
 
