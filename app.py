@@ -348,54 +348,66 @@ def find_deluxe_candidates(album, artist, releases, base_count, budget):
     return candidates
 
 
+def release_kind(r):
+    title = norm(label(r))
+    fmt = norm(' '.join(r.get('formats') or []))
+    if special(r) or re.search(r'\bdvd\b|blu.?ray|video|commentary|interview|track.by.track', title + ' ' + fmt): return 'special'
+    if re.search(r'\blive\b|karaoke|\bremix\b|\btribute\b', title): return 'special'
+    return 'deluxe' if DELUXE.search(title) else 'standard'
+
+
 def bonus_result(group, releases, related, budget):
-    original_pool = [r for r in releases if not VERSION.search(label(r)) and not special(r) and r['count']]
-    if not original_pool: original_pool = [r for r in releases if not special(r) and r['count']]
-    original_pool.sort(key=lambda r: (not r['official'], r['count'], r['date'] or '9999'))
-    if not original_pool: return '**Bonus Tracks：** 原始版本曲目資料不足，暫時無法比較。'
-
-    orig, base_tracks = best_tracks(original_pool, budget, reserve=3, attempts=3)
-    if not orig: return '**Bonus Tracks：** 暫時無法取得完整原版曲目。'
-
-    candidates = find_deluxe_candidates(group['title'], credit(group), releases, len(base_tracks), budget)
-    if not candidates and related and budget['left'] >= 3:
-        for g in related[:2]:
-            if SPECIAL.search(g['title']): continue
-            more, err, _ = editions_for(g['id'], budget)
-            if not err:
-                candidates.extend(r for r in more if deluxe_priority(r, len(base_tracks)) is not None)
-        candidates.sort(key=lambda r: deluxe_priority(r, len(base_tracks)))
-
-    if not candidates:
-        return '**Bonus Tracks：** 目前未找到可信的新增歌曲 Deluxe／Bonus 版本。\n\n*不代表官方從未推出其他版本；加速、慢速、純人聲及伴奏等特殊版本不列為新增歌曲。*'
-
-    selected = None
-    for candidate in candidates[:5]:
+    # Both titled Deluxe editions and ordinary releases with extra tracks may be useful.
+    # Compare tracks rather than assuming that a larger track count proves a Bonus Track.
+    valid = [r for r in releases if r.get('id') and 2 <= (r.get('count') or 0) <= 60 and r.get('official') and release_kind(r) != 'special']
+    if not valid:
+        return '**Bonus Tracks：** 目前缺乏可比較的正式發行版本，無法判定有無額外曲目。'
+    plain = [r for r in valid if release_kind(r) == 'standard']
+    if not plain:
+        return '**Bonus Tracks：** 尚未找到可確認的原始版本，無法可靠比較。'
+    minimum = min(r['count'] for r in plain)
+    # Prefer an early, non-Japanese standard issue for consistent track naming.
+    def rank(r):
+        region = r.get('country') or ''
+        locale = 0 if region in ('US', 'GB', 'XW', 'XE', 'CA', 'AU') else 2 if region == 'JP' else 1
+        return (locale, r.get('date') or '9999', r.get('count') or 999)
+    originals = sorted([r for r in plain if r['count'] == minimum], key=rank)
+    orig, base = best_tracks(originals, budget, reserve=2, attempts=min(4, len(originals)))
+    if not orig:
+        return '**Bonus Tracks：** 找到了原始版本，但暫時無法取得完整曲目，無法可靠比較。'
+    # Look for all official longer versions, not just ones labelled Deluxe.
+    longer = [r for r in valid if r['id'] != orig['id'] and r['count'] > len(base)]
+    longer.sort(key=lambda r: (release_kind(r) != 'deluxe', rank(r), -r['count']))
+    if not longer:
+        return '**Bonus Tracks：** 目前未查到比原版曲目更多的正式發行紀錄。\n\n*資料不足不代表官方從未發行 Bonus Tracks。*'
+    verified, failures = [], 0
+    for r in longer[:8]:
         if budget['left'] <= 0: break
-        tracks, err = tracklist(candidate['id'], budget)
-        if err or len(tracks) <= len(base_tracks): continue
-        diff = diff_tracks(base_tracks, tracks)
-        if diff is None: continue
-        selected = (candidate, tracks, diff)
-        break
-
-    if not selected:
-        return '**Bonus Tracks：** 找到可能的 Deluxe，但目前無法可靠比對完整曲目，暫不判定新增歌曲。'
-
-    cand, tracks, (new, alt) = selected
-    out = f"**原版：** {label(orig)}（{len(base_tracks)} 首）\n\n"
+        tracks, err = tracklist(r['id'], budget)
+        if err or len(tracks) != r['count']:
+            failures += 1
+            continue
+        comparison = diff_tracks(base, tracks)
+        if comparison is None: continue
+        new, alternate = comparison
+        if not new and not alternate: continue
+        verified.append((r, tracks, new, alternate))
+        if len(verified) >= 3: break
+    if not verified:
+        return '**Bonus Tracks：** 發現曲目數不同的發行版本，但目前無法證實額外收錄曲目。\n\n*不會只根據曲目數差異，推斷新增歌曲。*'
+    # A deluxe title is stronger evidence for a true bonus edition; otherwise clearly label extra tracks.
+    cand, tracks, new, alternate = verified[0]
+    named_deluxe = release_kind(cand) == 'deluxe'
+    out = f"**原版：** {label(orig)}（{len(base)} 首）\n\n"
     out += f"**比較版本：** {label(cand)}（{len(tracks)} 首）\n\n"
-
     if new:
         out += f"**新增或不同曲目（{len(new)}）：** " + '、'.join(new) + '\n\n'
     else:
         out += '**新增歌曲：** 未確認有全新歌曲。\n\n'
-
-    if alt:
-        out += f"**Remix／特殊音軌（{len(alt)}）：** " + '、'.join(alt) + '\n\n'
-
+    if alternate: out += f"**Remix／特殊音軌（{len(alternate)}）：** " + '、'.join(alternate) + '\n\n'
+    out += '**版本判定：** ' + ('此版本名稱具有 Deluxe／Bonus 標示。' if named_deluxe else '這是正式發行版本間的額外收錄差異，未確認官方將其稱作 Bonus Tracks。') + '\n\n'
     out += f"[查看延伸版本發行紀錄](https://musicbrainz.org/release/{cand['id']})\n\n"
-    out += '*以上是 MusicBrainz 的版本曲目差異，不等於官方 Bonus Tracks 認證。*'
+    out += '*以上為 MusicBrainz 收錄的曲目差異，並非官方 Bonus Tracks 認證。*'
     return out
 
 
