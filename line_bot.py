@@ -1,4 +1,5 @@
 import os, re, json, time, threading
+from difflib import SequenceMatcher
 from dataclasses import dataclass, field
 from functools import wraps
 import requests
@@ -9,7 +10,7 @@ from linebot.v3.webhooks import MessageEvent, TextMessageContent, PostbackEvent
 import app as music
 import music_hunter_core as core
 
-# V2.7.8.2：保留 V2.7.8.1 搜尋核心，獨立管理 LINE Reply。
+# V2.7.8.2.1：保留 V2.7.8.1 搜尋核心，獨立管理 LINE Reply。
 app = Flask(__name__)
 handler = WebhookHandler(core.SECRET)
 TOKEN = core.TOKEN
@@ -19,8 +20,9 @@ REPLY_WAIT, REPLY_LIMIT, JOB_LIMIT = 40, 52, 120
 RESULT_TTL, MAX_ACTIVE, TEXT_LIMIT = 1800, 4, 4000
 jobs, jobs_lock = {}, threading.Lock()
 local = threading.local()
-HELP = ('🎵 Music Hunter V2.7.8.2\n\n輸入歌名、專輯或歌詞片段。選定歌曲後可問「歌詞」「歌曲故事」「BPM」「專輯曲目」「Bonus Tracks」或「哪裡買」。\n'
-        '候選可直接輸入「第一首的歌詞」。若查詢較久，請稍後輸入「查看上次結果」；長結果可輸入「下一頁結果」。')
+slots = threading.BoundedSemaphore(MAX_ACTIVE)
+HELP = ('🎵 Music Hunter V2.7.8.2.1\n\n輸入歌名、專輯或歌詞片段。選定歌曲後可問「歌詞」「歌曲故事」「BPM」「專輯曲目」「Bonus Tracks」或「哪裡買」。\n'
+        '候選可直接輸入「第一首的歌詞」。若查詢較久，請稍後輸入「查看上次結果」；長結果可輸入「下一頁結果」。輸入 /0 清除目前歌曲、專輯與候選清單。')
 
 @dataclass
 class Job:
@@ -34,6 +36,7 @@ class Job:
     pages: list = field(default_factory=list)
     next_page: int = 0
     done: bool = False
+    cancelled: bool = False
     sending: bool = False
     claimed: bool = False
     gemini_failed: bool = False
@@ -41,14 +44,15 @@ class Job:
     timer: object = None
     lock: object = field(default_factory=threading.RLock)
 
-class JobExpired(BaseException):
-    pass
+class JobExpired(BaseException): pass
+class JobCancelled(BaseException): pass
 
 def current_job():
     return getattr(local,'job',None)
 
 def check_job():
     j = current_job()
+    if j and j.cancelled: raise JobCancelled()
     if j and time.monotonic()-j.started >= JOB_LIMIT: raise JobExpired()
 
 def guarded(fn):
@@ -150,6 +154,7 @@ def make_flex(obj,alt):
 def collect(uid,messages):
     j = current_job()
     if not j or j.uid!=uid: raise RuntimeError('沒有對應的 LINE 查詢工作')
+    if j.cancelled: raise JobCancelled()
     for message in messages:
         if isinstance(message,list): collect(uid,message)
         elif isinstance(message,dict): j.messages.append(message)
@@ -191,13 +196,23 @@ def make_pages(messages):
     pages.append(messages)
     return pages
 
+def quick_actions(messages):
+    out = [dict(m) for m in messages]
+    text = str(out[-1].get('text') or '')
+    options = []
+    if '下一頁結果' in text: options.append(('下一頁結果','下一頁結果'))
+    if '查看上次結果' in text: options.append(('查看上次結果','查看上次結果'))
+    options.append(('重新查詢 /0','/0'))
+    out[-1]['quickReply'] = {'items':[{'type':'action','action':{'type':'message','label':label,'text':value}} for label,value in options]}
+    return out
+
 def send_reply(token,messages,started):
     if not token or time.monotonic()-started>=REPLY_LIMIT:
         app.logger.warning('Reply Token 超過本程式的安全使用時間')
         return "failed"
     if not 1<=len(messages)<=5: raise ValueError('每次 Reply 只能有 1 至 5 則訊息')
     try:
-        r = line_post('/message/reply',{'replyToken':token,'messages':messages})
+        r = line_post('/message/reply',{'replyToken':token,'messages':quick_actions(messages)})
         if r.ok: return "ok"
         app.logger.warning('LINE Reply 失敗 HTTP %s',r.status_code)
         # 明確被拒絕的 Flex 才能嘗試文字提示；不重送不確定的網路請求。
@@ -210,7 +225,7 @@ def send_reply(token,messages,started):
             if invalid:
                 if time.monotonic()-started<REPLY_LIMIT:
                     try:
-                        retry = line_post('/message/reply',{'replyToken':token,'messages':split_text('卡片格式暫時無法顯示。請輸入「查看上次結果」取得文字版。')})
+                        retry = line_post('/message/reply',{'replyToken':token,'messages':quick_actions(split_text('卡片格式暫時無法顯示。請輸入「查看上次結果」取得文字版。'))})
                         app.logger.info('LINE 文字提示 HTTP %s',retry.status_code)
                     except requests.RequestException: pass
                 return "invalid_flex"
@@ -229,9 +244,10 @@ def quick_reply(token,text,started):
 
 def deadline_reply(j):
     with j.lock:
-        if j.claimed: return
+        if j.claimed or j.cancelled: return
         j.claimed,j.sending = True,True
     try:
+        if j.cancelled: return
         send_reply(j.token,split_text('這次查詢需要較長時間，仍在背景處理。\n請稍後輸入「查看上次結果」，不必重新搜尋。'),j.started)
     finally:
         with j.lock: j.sending = False
@@ -239,36 +255,41 @@ def deadline_reply(j):
 def run_job(j):
     local.job = j
     try:
-        if j.private: loading(j.uid)
-        check_job()
-        if j.kind=='track': core.process_track(j.uid,*j.data)
-        else: core.process(j.uid,j.data)
-        if j.gemini_failed:
-            collect_text(j.uid,'部分 Gemini 功能暫時無法使用；結果可能不完整，可稍後再試。')
-        try: j.messages = validate_cards(j.messages)
-        except JobExpired: pass
-    except JobExpired:
-        collect_text(j.uid,'查詢已達處理時間上限。部分結果可能不完整，請稍後重試或提供更明確的歌曲／專輯資訊。')
-    except Exception:
-        app.logger.exception('Music Hunter 查詢失敗')
-        collect_text(j.uid,'查詢時發生問題，請稍後再試。')
+        try:
+            if j.private: loading(j.uid)
+            check_job()
+            if j.kind=='track': core.process_track(j.uid,*j.data)
+            else: core.process(j.uid,j.data)
+            check_job()
+            if j.gemini_failed: collect_text(j.uid,'部分 Gemini 功能暫時無法使用；結果可能不完整，可稍後再試。')
+            try: j.messages = validate_cards(j.messages)
+            except JobExpired: pass
+        except JobExpired:
+            collect_text(j.uid,'查詢已達處理時間上限。部分結果可能不完整，請稍後重試或提供更明確的歌曲／專輯資訊。')
+        except Exception:
+            app.logger.exception('Music Hunter 查詢失敗')
+            collect_text(j.uid,'查詢時發生問題，請稍後再試。')
+        with j.lock:
+            if j.cancelled: return
+            j.pages = make_pages(j.messages.copy())
+            j.done,j.finished = True,time.monotonic()
+            immediate = not j.claimed
+            if immediate:
+                j.claimed,j.sending = True,True
+                j.timer.cancel()
+        if not immediate: return
+        try:
+            if j.cancelled: return
+            status = send_reply(j.token,j.pages[0],j.started)
+            with j.lock:
+                if status=="ok": j.next_page = 1
+                elif status=="invalid_flex": j.pages = make_pages([t for m in j.messages for t in as_text(m)])
+        finally:
+            with j.lock: j.sending = False
+    except JobCancelled: pass
     finally:
         if hasattr(local,'job'): del local.job
-    with j.lock:
-        j.pages = make_pages(j.messages.copy())
-        j.done,j.finished = True,time.monotonic()
-        immediate = not j.claimed
-        if immediate:
-            j.claimed,j.sending = True,True
-            j.timer.cancel()
-    if not immediate: return
-    try:
-        status = send_reply(j.token,j.pages[0],j.started)
-        with j.lock:
-            if status=="ok": j.next_page = 1
-            elif status=="invalid_flex": j.pages = make_pages([t for m in j.messages for t in as_text(m)])
-    finally:
-        with j.lock: j.sending = False
+        slots.release()
 
 def get_result(uid,token,started,next_only=False):
     with jobs_lock: j = jobs.get(uid)
@@ -290,6 +311,7 @@ def get_result(uid,token,started,next_only=False):
         page = j.pages[index]
     def deliver():
         try:
+            if j.cancelled: return
             status = send_reply(token,page,started)
             with j.lock:
                 if status=="ok": j.next_page = index+1
@@ -313,7 +335,7 @@ def submit(uid,token,kind,data,private,started):
             if busy:
                 quick_reply(token,'上一筆查詢尚未完成，請稍候。完成後可輸入「查看上次結果」。',started)
                 return
-        if sum(not j.done or j.sending for j in jobs.values())>=MAX_ACTIVE:
+        if not slots.acquire(blocking=False):
             quick_reply(token,'目前查詢較多，請稍後再試。',started)
             return
         j = Job(uid,token,started,kind,data,private)
@@ -322,6 +344,30 @@ def submit(uid,token,kind,data,private,started):
         j.timer.daemon = True
         j.timer.start()
         threading.Thread(target=run_job,args=(j,),daemon=True).start()
+
+def reset_chat(uid,token,started):
+    with jobs_lock:
+        old = jobs.pop(uid,None)
+        if old:
+            with old.lock:
+                old.cancelled,old.claimed = True,True
+                if old.timer: old.timer.cancel()
+        with core.state_lock: core.state.pop(uid,None)
+    quick_reply(token,'🎵 已清除目前歌曲、專輯、候選清單及上次結果。\n請直接輸入新的歌名、歌手、專輯或歌詞片段。',started)
+
+_original_update_state = core.update_state
+def safe_update_state(uid,reset=False,**fields):
+    def apply():
+        before = core.get_state(uid)
+        if not reset and 'album_id' in fields and fields['album_id']!=before.get('album_id'):
+            for k,v in {'album_group':None,'bonus_text':'','bonus_key':'','tracklist':[],'track_release_id':''}.items(): fields.setdefault(k,v)
+        return _original_update_state(uid,reset=reset,**fields)
+    j = current_job()
+    if j:
+        with j.lock:
+            if j.cancelled: raise JobCancelled()
+            return apply()
+    return apply()
 
 # 長段原文對譯不再只取前 35 行；原文必須由使用者提供。
 def translate_lines(uid,text):
@@ -346,9 +392,365 @@ def translate_lines(uid,text):
     collect_text(uid,'📝 原文／繁體中文逐句對照\n\n'+'\n\n'.join(output)+'\n\n註：譯文僅供理解，未必完全符合原作者原意。')
     core.update_state(uid,awaiting_translation=failed,focus='lyrics_translation')
 
+# V2.7.8.2.1：明確指定的專輯優先於對話狀態。
+ALBUM_COMMANDS = [
+    ('detail',r'(?:詳細版本|版本明細|詳細比較)'),
+    ('bonus',r'(?:bonus\s*tracks?|額外曲目|加收曲目|新增曲目|多收錄哪些歌)'),
+    ('buy',r'(?:哪裡(?:可以)?買|購買(?:連結|點)?|買得到|入手|哪裡有賣)'),
+    ('tracks',r'(?:專輯曲目|曲目列表|查看曲目|tracklist|有哪些歌)'),
+    ('versions',r'(?:專輯版本|查看版本|有哪些版本|有什麼版本|實體版本|收藏版本|版本|(?:cd|黑膠|彩膠)(?:\s*(?:和|與|或|及|/|／|、)\s*(?:cd|黑膠|彩膠))?(?:版本)?|deluxe(?:\s*(?:and|或|與|和|/|／)\s*standard)?|standard|editions?)'),
+    ('album',r'(?:專輯資訊|專輯介紹|這張專輯|專輯|album)')
+]
+def album_command(raw):
+    t = re.sub(r'[？?！!。]+$','',raw.strip())
+    pref = re.match(r'^(?:請問)?\s*(?:哪裡可以買|哪裡買|我想買|我想購買|我要買)\s*(.+)$',t)
+    if pref and not re.search(r'哪裡買|買得到|購買',pref.group(1)):
+        target = re.sub(r'\s*(?:CD|黑膠|彩膠|實體|專輯)(?:嗎)?$','',pref.group(1),flags=re.I).strip()
+        m = re.fullmatch(r'(.+?)\s*的\s*(.+)',target)
+        return 'buy',(m.group(2).strip() if m else target),(m.group(1).strip() if m else ''),music.detect_medium(raw)
+    for action,pat in ALBUM_COMMANDS:
+        m = re.search(r'(?:(?:有沒有|是否有|有|的)\s*)?'+pat+r'\s*(?:嗎|呢|吧|有哪些|有什麼|嗎)?$',t,re.I)
+        if not m: continue
+        target = t[:m.start()].strip()
+        target = re.sub(r'\s*(?:這張專輯|那張專輯|這張|那張|的專輯|專輯|有沒有|是否有|的|有)$','',target,flags=re.I).strip()
+        target = re.sub(r'^(?:請問|請幫我查|幫我查|請查|查詢|查|搜尋|我想知道|我想買|我想購買|我要買)\s*','',target)
+        if action=='buy': target = re.sub(r'(?:\s*[，,]?\s*現在還|\s*(?:CD|黑膠|彩膠|vinyl|實體|專輯))+$','',target,flags=re.I).strip()
+        target = target.strip(' 「」『』"\'：:，,')
+        if not target or re.fullmatch(r'(?:這|那|目前|剛剛|這首歌|那首歌|這首|那首|它|此|這張|那張|查看|請問)(?:的|專輯)?',target): target = ''
+        if target and re.search(r'這首歌|那首歌|所屬專輯|哪張專輯',target) and action=='album': return None
+        artist = ''
+        named = re.fullmatch(r'(.+?)\s*的\s*(.+)',target)
+        named_by = re.fullmatch(r'(.+?)\s+(?:by|[—–-])\s+(.+)',target,re.I)
+        if named: artist,target = named.group(1).strip(),named.group(2).strip()
+        elif named_by: target,artist = named_by.group(1).strip(),named_by.group(2).strip()
+        if target in ('這張','那張','目前','剛剛','這張專輯','那張專輯'): target = ''
+        return action,target,artist,music.detect_medium(raw)
+    return None
+
+def compact_title(t):
+    t = core.norm(t)
+    t = re.sub(r'\bf\*+ing\b','fucking',t)
+    return re.sub(r'[^\w]+','',t,flags=re.UNICODE).replace('_','')
+
+def closeness(a,b):
+    a,b = compact_title(a),compact_title(b)
+    if not a or not b: return 0.0
+    return 1.0 if a==b else SequenceMatcher(None,a,b).ratio()
+
+def album_matches(title,artist):
+    raw = title.strip(' 「」『』"\'')
+    expanded = re.sub(r'\bf\*+ing\b','fucking',raw,flags=re.I)
+    variants = list(dict.fromkeys([raw,expanded,expanded.rstrip('.!?')]))
+    queries = []
+    if artist: queries.append(f'releasegroup:"{music.esc(expanded)}" AND artist:"{music.esc(artist)}"')
+    queries.extend(f'releasegroup:"{music.esc(x)}"' for x in variants)
+    budget,found,errors = {'left':8},{},[]
+    for query in dict.fromkeys(queries):
+        check_job()
+        data,err = music.mb('release-group',{'query':query,'limit':100},budget)
+        if err:
+            errors.append(str(err))
+            if '額度' in str(err) or '429' in str(err): break
+            continue
+        for g in (data or {}).get('release-groups',[]):
+            if not g.get('id') or g.get('primary-type') not in ('Album','EP'): continue
+            singer = core.credit(g)
+            ts = closeness(raw,g.get('title',''))
+            ars = 1.0 if not artist or music.same_artist(g,artist) else closeness(artist,singer)
+            if ts<1 and (not artist or ts<0.92 or ars<0.93 or len(compact_title(raw))<7): continue
+            if artist and ars<0.90: continue
+            k = (compact_title(g['title']),compact_title(singer))
+            rank = (ts,ars,g.get('first-release-date') or '')
+            if k not in found or rank>found[k][0]: found[k] = (rank,g)
+        if found and all(x[0][0]>=1 for x in found.values()): break
+        if budget['left']<=0: break
+    ranked = sorted(found.values(),key=lambda x:x[0],reverse=True)
+    if ranked and artist:
+        best = ranked[0][0]
+        ranked = [x for x in ranked if x[0][0]>=best[0]-0.02 and x[0][1]>=best[1]-0.03]
+    return [x[1] for x in ranked],errors
+
+def remember_album(uid,g,keep_song=False):
+    s = core.get_state(uid)
+    if keep_song:
+        core.update_state(uid,album=g['title'],artist=core.credit(g),album_id=g['id'],album_group=g,focus='album')
+    else:
+        core.update_state(uid,reset=True,album=g['title'],artist=core.credit(g),album_id=g['id'],album_group=g,focus='album')
+
+def album_data(uid):
+    s = core.get_state(uid)
+    g = s.get('album_group')
+    if g and g.get('id')==s.get('album_id'):
+        releases,err,truncated = music.editions_for(g['id'],{'left':6})
+        return g,releases,[],err,truncated
+    return core.fetch_album(s.get('album',''),s.get('artist',''),True)
+
+def render_album(uid,g,releases,err=None,versions=False,medium=''):
+    name,singer,gid = g['title'],core.credit(g),g['id']
+    remember_album(uid,g,keep_song=True)
+    standard,deluxe = core.version_choices(releases)
+    rows = [('專輯類型',g.get('primary-type') or '未註明')]
+    if standard: rows.append(('Standard',f'{standard["count"]} 首'))
+    if deluxe: rows.append(('Deluxe',f'{deluxe["count"]} 首'))
+    if err: rows.append(('發行版本','資料暫時無法完整取得，請稍後再試。'))
+    preferred = standard or next((r for r in releases if r.get('id') and r.get('count',0)>0),None)
+    actions = ([core.track_button(preferred['id'],singer)] if preferred else [])+[core.post('查看版本','nav|versions'),core.post('Bonus Tracks','nav|bonus'),core.uri('MusicBrainz 資料',f'https://musicbrainz.org/release-group/{gid}')]
+    core.push(uid,[core.album_card(name,singer,gid,g.get('first-release-date',''),rows,actions)])
+    if versions and not err:
+        pool = [r for r in releases if medium in core.media_set(r)] if medium in ('CD','黑膠') else releases
+        core.show_collectibles(uid,pool,name,singer)
+
+def detail_text(raw):
+    raw = str(raw)
+    marker = '**版本收錄明細：**'
+    if marker not in raw: return core.clean_text(raw,True)
+    rest = raw.split(marker,1)[1]
+    body,sep,tail = rest.partition('**資料說明：**')
+    records = re.split(r'(?m)^- ',body)
+    groups = {}
+    for entry in records:
+        lines = [x.strip() for x in entry.strip().splitlines() if x.strip()]
+        if not lines: continue
+        head = lines[0]
+        count = re.search(r'（(\d+) 首）$',head)
+        if not count: return core.clean_text(rest,True)
+        new = next((x.split('：',1)[1] for x in lines if x.startswith('- 新增／不同：')),'')
+        other = next((x.split('：',1)[1] for x in lines if x.startswith('- 特殊／替代音軌：')),'')
+        link = next((m.group(0) for x in lines for m in re.finditer(r'https://musicbrainz\.org/release/[0-9a-fA-F-]+',x)),'')
+        k = (count.group(1),tuple(sorted(core.norm(x) for x in new.split('、') if x)),tuple(sorted(core.norm(x) for x in other.split('、') if x)))
+        group = groups.setdefault(k,{'count':count.group(1),'new':new,'other':other,'refs':[]})
+        group['refs'].append((head[:count.start()],link))
+    if not groups: return core.clean_text(rest,True)
+    lines = ['💿 各版本曲目差異（相同曲目差異已合併）']
+    for i,g in enumerate(groups.values(),1):
+        lines.extend(['',f'版本組 {i}｜{g["count"]} 首（{len(g["refs"])} 筆發行紀錄）'])
+        if g['new']: lines.append('新增／不同：'+g['new'])
+        if g['other']: lines.append('特殊／替代：'+g['other'])
+        labels = {}
+        for label,link in g['refs']:
+            labels.setdefault(label,[]).append(link)
+        lines.append('發行紀錄：')
+        for label, links in labels.items():
+            lines.append('• '+label)
+            lines.extend(dict.fromkeys(x for x in links if x))
+    if sep: lines.extend(['','資料說明：'+core.clean_text(tail,True)])
+    return '\n'.join(lines)
+
+def show_bonus(uid,detail=False):
+    s = core.get_state(uid)
+    if not s.get('album'): return core.push_text(uid,'請先指定專輯名稱，或輸入「歌手的專輯名稱 Bonus Tracks」。')
+    key = s.get('album_id') or (core.norm(s['album']),core.norm(s.get('artist','')))
+    if detail and s.get('bonus_text') and s.get('bonus_key')==key: return core.push_text(uid,detail_text(s['bonus_text']))
+    g,releases,related,err,_ = album_data(uid)
+    if not g or err: return core.push_text(uid,'目前無法可靠取得版本比較資料，請稍後再試。')
+    result = str(core.bonus_result(g,releases,related,{'left':core.BONUS_BUDGET}))
+    core.update_state(uid,bonus_text=result,bonus_key=g['id'],album=g['title'],artist=core.credit(g),album_id=g['id'],album_group=g)
+    if detail: return core.push_text(uid,detail_text(result))
+    patterns = [('原版',r'^\*\*原版：\*\*\s*(.+)$'),('代表比較版本',r'^\*\*比較版本：\*\*\s*(.+)$'),('已比較版本',r'^\*\*已比較正式版本：\*\*\s*(.+)$'),('新增／不同曲目',r'^\*\*新增或不同曲目（\d+）：\*\*\s*(.+)$'),('特殊音軌',r'^\*\*Remix／特殊音軌（\d+）：\*\*\s*(.+)$')]
+    rows = []
+    for label,pattern in patterns:
+        m = re.search(pattern,result,re.M)
+        if m: rows.append((label,re.sub(r'〔[^〕]*〕','',m.group(1).strip())[:500]))
+    if not rows: rows = [('版本比較',core.clean_text(result)[:700])]
+    actions = [core.post('詳細版本','nav|bonus_detail'),core.post('哪裡買','nav|buy'),core.uri('資料來源',f'https://musicbrainz.org/release-group/{g["id"]}')]
+    core.push(uid,[core.album_card(g['title'],core.credit(g),g['id'],rows=rows,actions=actions)])
+
+def album_action(uid,action,medium='',raw=''):
+    s = core.get_state(uid)
+    if not s.get('album'): return core.push_text(uid,'請直接輸入專輯名稱與需求，例如「Ariana Grande 的 Positions 專輯版本」。')
+    if action in ('bonus','detail'): return show_bonus(uid,action=='detail')
+    if action=='buy': return core.show_purchase(uid)
+    if action=='tracks' and s.get('track_release_id'): return core.process_track(uid,s['track_release_id'],s.get('artist',''))
+    g,releases,_,err,_ = album_data(uid)
+    if not g: return core.push_text(uid,'暫時無法確認這張專輯，請稍後再試。')
+    if action=='tracks' and not err:
+        standard,deluxe = core.version_choices(releases)
+        preferred = deluxe if 'deluxe' in raw.casefold() and deluxe else standard
+        preferred = preferred or next((r for r in releases if r.get('id') and r.get('count',0)>0),None)
+        if preferred: return core.process_track(uid,preferred['id'],core.credit(g))
+    return render_album(uid,g,releases,err,action=='versions',medium)
+
+def present_album_choices(uid,title,items,action='album',medium='',offset=0):
+    core.update_state(uid,reset=(offset==0),active_list='album',candidate_type='album',query=title,candidates=items,offset=offset,pending_album_action=action,pending_album_medium=medium,focus='album_candidates',awaiting_translation=False)
+    page = items[offset:offset+10]
+    if not page: return core.push_text(uid,'目前沒有其他相符專輯。')
+    lines = [f'💿「{title}」可能的專輯']
+    lines += [f'{i}. {g["title"]} — {core.credit(g)}（{g.get("first-release-date") or "日期未知"}）' for i,g in enumerate(page,offset+1)]
+    lines.append('請回覆「第一張」等編號，將接續原先的查詢需求。')
+    if len(items)>offset+10: lines.append('回覆「查看更多」查看下一批。')
+    core.push_text(uid,'\n'.join(lines))
+
+def explicit_album(uid,title,artist,action,medium='',raw=''):
+    core.update_state(uid,reset=True,focus='album_search')
+    items,errors = album_matches(title,artist)
+    if not items:
+        # 只有確實辨識出新的歌手或專輯才重新搜尋，不採用舊對話的專輯。
+        p = core.safe_parse(raw or title+' 專輯')
+        a,t = str(p.get('artist') or '').strip(),str(p.get('album') or '').strip()
+        a = artist if artist and (not a or closeness(artist,a)<0.9) else a
+        if t and (compact_title(t)!=compact_title(title) or compact_title(a)!=compact_title(artist)):
+            items,more = album_matches(t,a)
+            errors += more
+        if not items:
+            message = '音樂資料庫暫時未能完成專輯搜尋，請稍後再試。' if errors else '目前沒有找到相符專輯。可輸入「歌手的專輯名稱 版本」縮小範圍。'
+            return core.push_text(uid,message)
+    if len(items)>1: return present_album_choices(uid,title,items,action,medium)
+    remember_album(uid,items[0])
+    return album_action(uid,action,medium,raw)
+
+def song_list(uid,title,offset=0):
+    prev = core.get_state(uid)
+    same = prev.get('active_list')=='song' and core.norm(prev.get('query'))==core.norm(title)
+    items,errors,success = core.song_candidates(title,'',{'left':15},pages=min(6,max(2,offset//10+2)))
+    j = current_job()
+    # 不因 429 重複轟炸 API；只有暫時連線錯誤且剩餘時間足夠才補查一次。
+    transient = any(re.search(r'500|502|503|504|連線|異常',str(e)) for e in errors)
+    limited = any(re.search(r'429|額度',str(e)) for e in errors)
+    if not items and transient and not limited and (not j or time.monotonic()-j.started<20):
+        time.sleep(1)
+        items,second,success2 = core.song_candidates(title,'',{'left':6},pages=1)
+        errors,success = second,success or success2
+    merged = {(core.norm(x.get('song')),core.norm(x.get('artist'))):x for x in (prev.get('candidates',[]) if same else [])}
+    for x in items: merged[(core.norm(x.get('song')),core.norm(x.get('artist')))]=x
+    items = sorted(merged.values(),key=lambda x:(bool(x.get('date')),x.get('date') or ''),reverse=True)
+    core.update_state(uid,reset=(offset==0),candidate_type='song',candidates=items,query=title,offset=offset,active_list='song',focus='song_candidates',lyric_query='',pending_song=None,awaiting_translation=False,tracklist=[],track_release_id='')
+    page = items[offset:offset+10]
+    if not page:
+        if errors or not success: return core.push_text(uid,'本次音樂資料庫搜尋未能取得完整結果，請稍後再試，或輸入「歌名 by 歌手」。')
+        return core.push_text(uid,'目前沒有找到相符的同名歌曲。可以改用「歌名 by 歌手」搜尋。')
+    lines = [f'🎵「{title}」同名歌曲（{offset+1}–{offset+len(page)}）','']
+    for i,x in enumerate(page,offset+1):
+        a = (x.get('albums') or [{}])[0]
+        lines.extend([f'{i}. {x.get("song")} — {x.get("artist")}',f'   專輯／EP：{a.get("title") or "未確認"}',f'   發行：{x.get("date") or "未知"}',''])
+    lines.append('💬 可回覆「第一首」「第一首的歌詞」「第一首的專輯」或「查看更多」。')
+    if errors: lines.append('部分搜尋來源未回應，候選可能不完整。')
+    core.push_text(uid,'\n'.join(lines))
+
+# BPM、調性與拍號各自擷取與交叉比對，不因一欄矛盾而清空其他欄。
+FIELD_NAMES = {'bpm':'BPM','key':'調性（Key）','meter':'拍號'}
+def music_fields(text):
+    found = {'bpm':set(),'key':set(),'meter':set()}
+    for pat in (r'(?<![\d.])(\d{2,3}(?:\.\d+)?)\s*(?:BPM|beats?\s+per\s+minute)\b',r'\b(?:BPM|tempo)\s*(?:of|is|at|[:：=])?\s*(\d{2,3}(?:\.\d+)?)(?![\d.])'):
+        for m in re.finditer(pat,text,re.I):
+            n = float(m.group(1))
+            if 30<=n<=300: found['bpm'].add(f'{n:g}')
+    kp = r'(?<![A-Za-z])([A-G])\s*([#♯b♭]?)\s*(major|minor|maj|min|大調|小調)\b'
+    for m in re.finditer(kp,text,re.I) if re.search(r'\bkey\b|調性|大調|小調',text,re.I) else []:
+        mode = '大調' if m.group(3).lower() in ('major','maj','大調') else '小調'
+        pitch = m.group(1).upper()+m.group(2).replace('♯','#').replace('♭','b')
+        # Enharmonic equivalents are grouped by pitch class and mode.
+        pc = {'C':0,'D':2,'E':4,'F':5,'G':7,'A':9,'B':11}[pitch[0]]
+        pc = (pc+(1 if pitch.endswith('#') else -1 if pitch.endswith('b') else 0))%12
+        names = ['C','C# / Db','D','D# / Eb','E','F','F# / Gb','G','G# / Ab','A','A# / Bb','B']
+        found['key'].add(names[pc]+' '+mode)
+    for pat in (r'(?:time\s*signature|meter|拍號)\s*(?:of|is|[:：=])?\s*(\d{1,2})\s*/\s*(\d{1,2})',r'(\d{1,2})\s*/\s*(\d{1,2})\s*(?:time\s*signature|time|拍號)'):
+        for m in re.finditer(pat,text,re.I):
+            n,d = int(m.group(1)),int(m.group(2))
+            if 1<=n<=24 and d in (2,4,8,16): found['meter'].add(f'{n}/{d}')
+    return found
+
+def show_features(uid,song='',artist=''):
+    s = core.get_state(uid)
+    song,artist = song or s.get('song',''),artist or s.get('artist','')
+    if not song: return core.push_text(uid,'請先選定歌曲，再詢問 BPM、調性或拍號。')
+    queries = [f'"{artist}" "{song}" BPM tempo key time signature',f'"{artist}" "{song}" SongBPM Tunebat key BPM',f'"{artist}" "{song}" time signature']
+    sources = core.search_sources(queries,limit=10)
+    evidence = {k:{} for k in FIELD_NAMES}
+    used = {}
+    for source in sources:
+        if not core.same_song_source(source,song,artist): continue
+        alternate = r'\b(?:remix|live|acoustic|sped up|slowed|instrumental|karaoke)\b'
+        if re.search(alternate,source.get('title',''),re.I) and not re.search(alternate,song,re.I): continue
+        values = music_fields(source.get('title','')+'\n'+source.get('summary',''))
+        if not any(values.values()): continue
+        idx = len(used)+1
+        used[idx] = source
+        for field,vals in values.items():
+            for value in vals: evidence[field].setdefault(value,set()).add(idx)
+    lines = [f'🎼 {song} — {artist}','']
+    for key,label in FIELD_NAMES.items():
+        vals = evidence[key]
+        if not vals: lines.append(label+'：未確認'); continue
+        ordered = sorted(vals,key=lambda v:(-len(vals[v]),float(v) if key=='bpm' else v))
+        parts = [v+(' BPM' if key=='bpm' else '')+'（來源 '+','.join(str(i) for i in sorted(vals[v]))+'）' for v in ordered]
+        lines.append(label+'：'+'／'.join(parts)+('（來源不一致）' if len(parts)>1 else ''))
+    if used:
+        lines.append('\n資料來源（網頁摘要所載，可能因版本及分析方法而異）：')
+        for i,x in used.items(): lines.append(f'{i}. {x["title"]}\n{x["url"]}')
+    else: lines.append('\n目前沒有足夠明確的網頁摘要可核實數值，不自行猜測。')
+    core.push_text(uid,'\n'.join(lines))
+    core.update_state(uid,song=song,artist=artist,focus='song',awaiting_translation=False)
+
+_original_process = core.process
+_original_set_song = core.set_song
+def set_song(uid,item,album=None,clear_candidates=True):
+    before = core.get_state(uid)
+    a = album or ((item.get('albums') or [{}])[0]) or {}
+    if core.norm(before.get('album'))!=core.norm(a.get('title','')) or core.norm(before.get('artist'))!=core.norm(item.get('artist','')):
+        core.update_state(uid,album_group=None,bonus_text='',bonus_key='',tracklist=[],track_release_id='')
+    return _original_set_song(uid,item,album,clear_candidates)
+
+def process(uid,raw):
+    raw = raw.strip()
+    s = core.get_state(uid)
+    # 翻譯、歌詞線索、候選歌曲等原有路由不得被專輯指令搶走。
+    if (core.request_translation(raw) and core.looks_like_pasted_lyrics(raw)) or (s.get('awaiting_translation') and core.looks_like_pasted_lyrics(raw)):
+        return _original_process(uid,raw)
+    num = core.ordinal(raw)
+    command = album_command(raw)
+    if num is not None:
+        if s.get('active_list')=='album':
+            items = s.get('candidates',[])
+            if not 1<=num<=len(items): return core.push_text(uid,'目前清單沒有這個編號。')
+            action = command[0] if command and command[0]!='album' else s.get('pending_album_action','album')
+            medium = (command[3] if command else '') or s.get('pending_album_medium','')
+            remember_album(uid,items[num-1])
+            return album_action(uid,action,medium,raw)
+        if command and command[0] in ('versions','bonus','detail','buy','tracks') and s.get('active_list') in ('song','lyric','tracklist'):
+            kind = s['active_list']
+            item = None
+            if kind=='song':
+                items = s.get('candidates',[])
+                if 1<=num<=len(items): item = items[num-1]
+            elif kind=='tracklist':
+                tracks = s.get('tracklist',[])
+                if 1<=num<=len(tracks): item = {**tracks[num-1],'albums':[{'title':s.get('album',''),'id':s.get('album_id','')}]}
+            else:
+                shown = s.get('lyric_shown',[])
+                if 1<=num<=len(shown):
+                    k = tuple(shown[num-1])
+                    found = next((x for x in s.get('lyric_candidates',[]) if core.lyric_key(x)==k),None)
+                    if found: item = core.resolve_song(found['song'],found['artist']) or found
+            if not item: return core.push_text(uid,'目前清單沒有這個編號。')
+            core.set_song(uid,item,clear_candidates=False)
+            return album_action(uid,command[0],command[3],raw)
+        return _original_process(uid,raw)
+    if core.is_more(raw) and s.get('active_list')=='album' and s.get('pending_album_action'):
+        return present_album_choices(uid,s.get('query',''),s.get('candidates',[]),s['pending_album_action'],s.get('pending_album_medium',''),s.get('offset',0)+10)
+    if core.is_features(raw):
+        m = re.search(r'\s*(?:的)?(?:BPM|tempo|調性|拍號|節奏|節拍|Key|time signature)\s*(?:是多少|是什麼|多少|嗎)?[？?。]*$',raw,re.I)
+        if m:
+            target = raw[:m.start()].strip().rstrip('的').strip()
+            if target and not re.fullmatch(r'(?:這|那|目前)(?:首歌|首|歌曲)?',target):
+                named = core.parse_explicit_song(target)
+                if named: return core.direct_song(uid,named[0],named[1],'features')
+                if s.get('song') and closeness(s['song'],target)==1: return show_features(uid,s['song'],s.get('artist',''))
+                return song_list(uid,target)
+    if command:
+        action,title,artist,medium = command
+        if title and not re.search(r'^(?:這首|那首|這張|那張|目前|剛剛)',title):
+            if not artist and s.get('song') and closeness(title,s['song'])==1 and s.get('album'):
+                return album_action(uid,action,medium,raw)
+            return explicit_album(uid,title,artist,action,medium,raw)
+        if not title and action!='album': return album_action(uid,action,medium,raw)
+    return _original_process(uid,raw)
+
+
 # 搜尋核心只負責產生結果，舊版 Push 與 Webhook 不會再被呼叫。
 core.push,core.push_text,core.flex = collect,collect_text,make_flex
 core.translate_lines = translate_lines
+core.process,core.song_list,core.show_bonus,core.show_features,core.set_song = process,song_list,show_bonus,show_features,set_song
+core.update_state = safe_update_state
 music.gemini = core.music_gemini = bounded_gemini
 music.mb = core.mb = guarded(music.mb)
 music.tavily_search = core.tavily_search = guarded(music.tavily_search)
@@ -360,7 +762,7 @@ def chat_id(event):
     return group or room or user,bool(user and not group and not room)
 
 @app.route('/',methods=['GET'])
-def home(): return 'Music Hunter LINE Bot V2.7.8.2 is running!'
+def home(): return 'Music Hunter LINE Bot V2.7.8.2.1 is running!'
 
 @app.route('/no-cover.png',methods=['GET'])
 def no_cover(): return core.no_cover()
@@ -380,6 +782,7 @@ def on_message(event):
     token = getattr(event,'reply_token',None)
     if not raw or not uid or not token: return
     cmd = core.norm(raw)
+    if cmd in ('/0','清空對話','重新開始','重置對話'): return reset_chat(uid,token,started)
     if cmd in ('help','幫助','使用說明'): return quick_reply(token,HELP,started)
     if cmd in ('查看上次結果','上次結果','查看結果'): return get_result(uid,token,started)
     if cmd=='下一頁結果': return get_result(uid,token,started,True)
