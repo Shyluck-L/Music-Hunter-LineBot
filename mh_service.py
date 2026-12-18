@@ -8,14 +8,14 @@ import mh_budget as budget
 import line_bot as bot
 
 core,music=bot.core,bot.music
-HELP=('🎵 AI Music Hunter V2.8\n\n'
+HELP=('🎵 Music Hunter V2.8\n\n'
       '搜尋歌曲／搜尋專輯／歌詞尋歌：可直接輸入自然語言，也可用 /1、/2、/3。\n'
       '歌曲：歌詞、歌詞解讀、歌曲背景、BPM／Key、拍號、歌曲版本、所屬專輯。\n'
       '專輯：曲目列表、專輯版本、Bonus Tracks、專輯背景、購買連結。\n'
       '可直接問「歌名 by 歌手的歌詞」「Perfect 的 BPM」「Positions Bonus Tracks」。\n'
       '候選可回覆「第三首的歌詞」「第二個版本」。/0 重開，返回可回到相關對象。\n'
       '查詢較久：查看上次結果；長結果：下一頁結果。歌詞依授權與帳號設定提供。')
-WELCOME='🎵 AI Music Hunter V2.8\n今天想查詢什麼？可點下方選項，或直接輸入歌名、專輯或歌詞片段。'
+WELCOME='🎵 Music Hunter V2.8\n今天想查詢什麼？可點下方選項，或直接輸入歌名、專輯或歌詞片段。'
 VIEWS, VIEW_LOCK={},threading.RLock()
 
 def invalidate(uid):
