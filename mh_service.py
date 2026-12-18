@@ -107,9 +107,9 @@ def decorate_cards(uid,messages):
 
 def decorate_pages(uid,pages):
     s=core.get_state(uid)
-    for page in pages:
-        text=page[-1].get('text','')
-        page[-1]['quickReply']={'items':options(uid,s,text)}
+    for i,page in enumerate(pages):
+        items=result_options(has_next=True) if i+1<len(pages) else options(uid,s)
+        page[-1]['quickReply']={'items':items}
     return pages
 
 def tell(uid,t): core.push_text(uid,t)
