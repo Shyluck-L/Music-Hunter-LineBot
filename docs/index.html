@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="AI Music Hunter：在 LINE 查歌，探索近期熱門專輯，瀏覽個人收藏與音樂知識。">
+<meta name="color-scheme" content="light">
+<title>AI Music Hunter</title>
+<style>
+:root{--ink:#292521;--rust:#9e4934;--muted:#756b5f;--paper:#f8f2e7;--white:#fffdf8;--line:#ddd0bc;--shadow:0 12px 32px #39281b0b}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;color:var(--ink);background:var(--paper);font-family:"Noto Sans TC","Microsoft JhengHei",Arial,sans-serif;line-height:1.65}a{color:inherit;text-decoration:none}a:focus-visible{outline:3px solid var(--rust);outline-offset:4px}.shell{width:min(1120px,calc(100% - 48px));margin:auto}
+.topbar{border-bottom:1px solid var(--line)}.topbar .shell{min-height:76px;display:flex;align-items:center;justify-content:space-between;gap:20px}.brand{display:flex;align-items:center;gap:12px;font:700 21px Georgia,serif;letter-spacing:-.5px}.record{width:32px;height:32px;display:inline-grid;place-items:center;border-radius:50%;background:repeating-radial-gradient(circle,#292521 0 2px,#493d30 2px 3px);flex:none}.record:after{content:"";width:11px;height:11px;border-radius:50%;background:var(--rust);border:3px solid #d7ae88}.nav{display:flex;align-items:center;gap:22px;font-size:13px;font-weight:600}.nav a:hover{color:var(--rust)}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.02fr);align-items:center;gap:24px;padding:54px 0 48px}.hero h1{font:700 clamp(49px,6.4vw,84px)/.98 Georgia,serif;letter-spacing:-3.5px;margin:0 0 22px}.hero h1 em{font-style:normal;color:var(--rust)}.hero p{margin:0;max-width:440px;color:var(--muted);font-size:16px}.hero-art{position:relative;overflow:hidden;border-radius:10px;mix-blend-mode:multiply}.hero-art img{display:block;width:100%;aspect-ratio:2/1;object-fit:cover}.hero-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:24px}.button{display:inline-flex;gap:10px;justify-content:center;align-items:center;padding:11px 18px;border-radius:6px;font-size:14px;font-weight:700;border:1px solid var(--ink);background:var(--ink);color:var(--white);min-height:44px}.button:hover{background:var(--rust);border-color:var(--rust)}.button.outline{background:transparent;color:var(--ink);border-color:var(--line)}.button.outline:hover{background:var(--white);color:var(--rust);border-color:var(--rust)}
+.section-heading{border-top:1px solid var(--line);padding-top:25px;margin:0 0 17px;display:flex;align-items:center;justify-content:space-between;gap:15px}.section-heading h2{font:700 29px Georgia,"Noto Sans TC",serif;margin:0}.section-heading p{margin:0;font-size:13px;color:var(--muted)}
+.entries{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:17px;margin-bottom:39px}.entry{position:relative;display:flex;flex-direction:column;align-items:flex-start;padding:27px 29px;min-height:200px;border:1px solid var(--line);border-radius:10px;background:var(--white);box-shadow:var(--shadow);overflow:hidden;transition:transform .16s,border-color .16s}.entry:hover{transform:translateY(-3px);border-color:var(--rust)}.entry.primary{background:var(--ink);color:var(--white);border-color:var(--ink)}.entry.primary:hover{border-color:var(--rust);background:#382e27}.entry .category{font-size:12px;color:var(--rust);font-weight:700;margin-bottom:13px}.entry.primary .category{color:#e5ae88}.entry h3{font:700 28px/1.16 Georgia,"Noto Sans TC",serif;margin:0 0 9px;letter-spacing:-.5px}.entry p{font-size:14px;color:var(--muted);margin:0 38px 21px 0;max-width:400px}.entry.primary p{color:#dfd2c2}.entry .go{font-size:13px;font-weight:700;color:var(--rust);margin-top:auto;border-bottom:1px solid currentColor;padding-bottom:2px}.entry.primary .go{color:#e5ae88}.entry .arrow{position:absolute;right:26px;bottom:26px;font:400 30px Georgia,serif;color:var(--rust)}.entry.primary .arrow{color:#e5ae88}
+.foot{border-top:1px solid var(--line);padding:24px 0 31px;color:var(--muted);font-size:12px}.foot .shell{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}.foot p{margin:0}.foot a{text-decoration:underline;text-underline-offset:3px}.foot a:hover{color:var(--rust)}
+@media(max-width:760px){
+.shell{width:calc(100% - 32px)}.topbar .shell{min-height:64px}.brand{font-size:18px}.nav{gap:12px;font-size:12px}.nav .optional{display:none}.hero{grid-template-columns:1fr;gap:23px;padding:34px 0 27px}.hero h1{font-size:clamp(43px,12vw,68px);letter-spacing:-2px;margin-bottom:16px}.hero p{font-size:14px}.hero-art img{max-height:215px;object-position:center 58%}.hero-actions{margin-top:19px}.section-heading{padding-top:20px}.section-heading h2{font-size:25px}.section-heading p{display:none}.entries{gap:12px}.entry{padding:21px 20px;min-height:192px}.entry h3{font-size:24px}.entry p{font-size:13px;margin-right:0}.entry .arrow{right:17px;bottom:17px;font-size:24px}
+}
+@media(max-width:480px){.entries{grid-template-columns:1fr}.entry{min-height:174px}.nav .mobile-hide{display:none}.hero-art img{max-height:none}.foot .shell{align-items:flex-start;flex-direction:column}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.entry{transition:none}}
+</style>
+</head>
+<body>
+<header class="topbar">
+<div class="shell">
+<a class="brand" href="./" aria-label="AI Music Hunter 首頁">
+<span class="record" aria-hidden="true"></span>AI Music Hunter
+</a>
+<nav class="nav" aria-label="主要功能">
+<a href="https://lin.ee/sPpXLVu" target="_blank" rel="noopener noreferrer" class="optional">LINE 查歌</a>
+<a href="discovery/">探索專輯</a>
+<a href="https://shyluck-l.github.io/my-album-collection/" target="_blank" rel="noopener noreferrer" class="optional">我的收藏</a>
+<a href="https://shyluck-l.github.io/music-audio-wiki/" target="_blank" rel="noopener noreferrer" class="mobile-hide">音樂知識</a>
+</nav>
+</div>
+</header>
+<main class="shell">
+<section class="hero">
+<div>
+<h1>Find music.<br><em>Explore more.</em></h1>
+<p>從一首歌出發，探索新專輯、收藏喜愛的音樂，也認識更多音樂知識。</p>
+<div class="hero-actions">
+<a class="button" href="https://lin.ee/sPpXLVu" target="_blank" rel="noopener noreferrer">開啟 LINE Bot <span aria-hidden="true">↗</span></a>
+<a class="button outline" href="discovery/">探索近期專輯 <span aria-hidden="true">→</span></a>
+</div>
+</div>
+<div class="hero-art">
+<img src="discovery/assets/listening-corner.png" alt="復古音響、耳機與專輯封套手繪插圖" width="1774" height="887">
+</div>
+</section>
+<section aria-labelledby="explore-title">
+<div class="section-heading">
+<h2 id="explore-title">探索音樂</h2>
+<p>選擇你想開始的地方</p>
+</div>
+<div class="entries">
+<a class="entry primary" href="https://lin.ee/sPpXLVu" target="_blank" rel="noopener noreferrer">
+<span class="category">LINE 智慧音樂查詢</span>
+<h3>Music Hunter</h3>
+<p>透過自然語言查詢歌曲、專輯、版本、音樂資訊及歌詞線索。</p>
+<span class="go">加入 LINE Bot</span>
+<span class="arrow" aria-hidden="true">↗</span>
+</a>
+<a class="entry" href="discovery/">
+<span class="category">近期熱門專輯</span>
+<h3>Album Discovery</h3>
+<p>從各地熱門榜單中，依發行時間與音樂類型探索並隨機推薦專輯。</p>
+<span class="go">探索新專輯</span>
+<span class="arrow" aria-hidden="true">→</span>
+</a>
+<a class="entry" href="https://shyluck-l.github.io/my-album-collection/" target="_blank" rel="noopener noreferrer">
+<span class="category">個人音樂收藏</span>
+<h3>My Album Collection</h3>
+<p>瀏覽珍藏的專輯、曲目資訊，以及個人的聆聽與收藏心得。</p>
+<span class="go">瀏覽收藏網站</span>
+<span class="arrow" aria-hidden="true">↗</span>
+</a>
+<a class="entry" href="https://shyluck-l.github.io/music-audio-wiki/" target="_blank" rel="noopener noreferrer">
+<span class="category">音樂知識</span>
+<h3>Music Knowledge</h3>
+<p>瀏覽 Music &amp; Audio Wiki，認識音樂、音訊及聆聽相關知識。</p>
+<span class="go">閱讀音樂知識</span>
+<span class="arrow" aria-hidden="true">↗</span>
+</a>
+</div>
+</section>
+</main>
+<footer class="foot">
+<div class="shell">
+<p>AI Music Hunter · 生成式 AI 期末專案</p>
+<a href="https://github.com/shyluck-l/Music-Hunter-LineBot" target="_blank" rel="noopener noreferrer">GitHub 原始碼 ↗</a>
+</div>
+</footer>
+</body>
+</html>
