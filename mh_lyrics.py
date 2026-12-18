@@ -107,20 +107,20 @@ def translate_lyrics(lines):
     return translations,bool(missing or any(x not in translations for x in lines))
 
 # 個人學習模式僅提供有限片段；這些是產品上限，不是法律安全門檻。
-MAX_EXCERPT_LINES = 4
-MAX_EXCERPT_CHARS = 160
+# MAX_EXCERPT_LINES = 4
+# MAX_EXCERPT_CHARS = 160
 
-def study_excerpt(lines):
-    # Never return an entire lyric, including unusually short songs.
-    if len(lines)<2: return []
-    cap=min(MAX_EXCERPT_LINES,max(1,len(lines)//4),len(lines)-1)
-    chars=0
-    output=[]
-    for line in lines[:cap]:
-        if chars+len(line)>MAX_EXCERPT_CHARS: break
-        output.append(line)
-        chars+=len(line)
-    return output
+# def study_excerpt(lines):
+#     # Never return an entire lyric, including unusually short songs.
+#     if len(lines)<2: return []
+#     cap=min(MAX_EXCERPT_LINES,max(1,len(lines)//4),len(lines)-1)
+#     chars=0
+#     output=[]
+#     for line in lines[:cap]:
+#         if chars+len(line)>MAX_EXCERPT_CHARS: break
+#         output.append(line)
+#         chars+=len(line)
+#     return output
 
 def find_lyrics(song,artist,album=''):
     from difflib import SequenceMatcher
@@ -218,10 +218,6 @@ def show_lyrics(uid,song='',artist='',original_only=False):
     song,artist=song or item.get('song',''),artist or item.get('artist','')
     if not song or not artist:
         return core.push_text(uid,'請先選定歌曲與歌手。')
-    # job=bot.current_job()
-    # if not job or not mh_rights.uid_allowed(job.actor,job.private):
-    #     core.update_state(uid,awaiting_translation=True,search_mode='pasted-lyrics')
-    #     return core.push_text(uid,'自動歌詞片段查詢僅開放給設定的本人私人聊天室。可貼上有權使用的原文，或選擇歌詞解讀。')
     album=state.get('album','')
     if not album and item.get('albums'):
         album=(item['albums'][0] or {}).get('title','')
@@ -230,31 +226,29 @@ def show_lyrics(uid,song='',artist='',original_only=False):
         return core.push_text(uid,err+' 可貼上想理解的原文片段。')
     if record.get('instrumental') and not lines:
         return core.push_text(uid,'此錄音標示為純演奏曲。')
-    lines=study_excerpt(lines)
+   #lines=study_excerpt(lines)
     if not lines:
-        return core.push_text(uid,'此資料沒有適合單獨提供的短片段。可使用「歌詞解讀」。')
-    heading=f'🎵 {song} — {artist}\n個人學習：短片段\nLRCLIB 版本：{record.get("albumName") or "未註明"}\n\n'
-    source=f'\n\n來源：{LRCLIB}/api/get/{record["id"]}'
+        return core.push_text(uid,'此資料沒有適合提供之歌詞。可使用「歌詞解讀」。')
+    heading=f'🎵 {song} — {artist}\n專輯版本：{record.get("albumName") or "未註明"}\n\n'
+    #source=f'\n\n來源：{LRCLIB}/api/get/{record["id"]}'
     if original_only:
-        return core.push_text(uid,heading+'\n'.join(lines)+source)
+        return core.push_text(uid,heading+'\n'.join(lines))
     translated,partial=translate_lyrics(lines)
     output='\n\n'.join(x+'\n'+translated.get(x,'（本行未取得翻譯）') for x in lines)
-    note='\n\n註：僅提供學習片段；譯文僅供理解，未必符合原作者原意。'
+    note='\n\n註：譯文僅供理解，未必符合原作者原意。'
     if partial:
         note+='\n部分翻譯未完成，可稍後重試。'
-    core.push_text(uid,heading+output+source+note)
+    core.push_text(uid,heading+output+note)
 # 修正 BPM 等名稱與功能指令衝突；先處理明確的歌名要求，再做意圖辨識。
 AMBIGUOUS_TITLES={'bpm','key','tempo'}
 def is_short_title(title):
     return compact(title) in AMBIGUOUS_TITLES
 
 def exact_recordings(title,artist,budget,pages):
-    # 短歌名容易被 MusicBrainz 的模糊搜尋淹沒；使用多種查詢式，再驗證實際 recording 名稱。
     found,errors,success={},[],False
     q=f'recording:"{music.esc(title)}"'
     artist_clause=f' AND artist:"{music.esc(artist)}"' if artist else ''
-    queries=[(q+f' AND release:"{music.esc(title)}"'+artist_clause,0),
-             (q+artist_clause+' AND primarytype:single',0)]
+    queries=[(q+f' AND release:"{music.esc(title)}"'+artist_clause,0),(q+artist_clause+' AND primarytype:single',0)]
     queries.extend((q+artist_clause,i*100) for i in range(min(3,max(1,pages))))
     for query,offset in dict.fromkeys(queries):
         bot.check_job()
@@ -266,12 +260,11 @@ def exact_recordings(title,artist,budget,pages):
             continue
         success=True
         for r in (data or {}).get('recordings',[]):
-            if not r.get('id') or base_title(r.get('title'))!=base_title(title): continue
+            if not r.get('id') or not (music.recording_title_matches(r,music.aliases(title,music.SONGS)) or base_title(r.get('title'))==base_title(title)): continue
             singer=core.credit(r)
             if artist and not (music.same_artist(r,artist) or same_artist(singer,artist)): continue
             albums=music.rec_albums(r)
-            item={'id':r['id'],'song':r['title'],'artist':singer,'albums':albums,'date':r.get('first-release-date') or '',
-                  'score':int(r.get('score') or 0),'hint':False,'length':r.get('length')}
+            item={'id':r['id'],'song':r['title'],'artist':singer,'albums':albums,'date':r.get('first-release-date') or '','score':int(r.get('score') or 0),'hint':False,'length':r.get('length')}
             key=(norm(item['song']),norm(singer))
             old=found.get(key)
             if not old or (bool(albums),bool(item['date']),item['score'])>(bool(old['albums']),bool(old['date']),old['score']): found[key]=item

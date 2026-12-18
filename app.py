@@ -490,33 +490,76 @@ def hint_artists(song):
         print('Artist hints:',type(e).__name__)
         return []
 
+def song_version_marker(text):
+    return bool(re.search(r'\b(?:live|remix|mix|edit|acoustic|instrumental|karaoke|demo|remaster(?:ed)?|version|ver\.?|cover|sped\s*up|slowed|reverb|a[ -]?cappella|mono|stereo)(?:\s+\d{4})?\s*(?:$|[)\]】])|\b(?:live\s+(?:at|from|in|on)\s+|remix\s+by\s+|feat(?:uring)?\.?\s+|ft\.?\s+)|ライブ|ライヴ|リミックス|アコースティック|インスト|カラオケ|デモ|リマスター|バージョン|라이브|리믹스|어쿠스틱|인스트루멘탈|노래방|데모|리마스터|버전|現場|现场|混音|伴奏|演奏版|重製|重制|重錄|重录|版本',norm(text),re.I))
+
+def song_title_forms(text):
+    text=norm(text)
+    if not text: return []
+    forms=[text]
+    m=re.fullmatch(r'([^()\[\]【】]+?)\s*(?:\(([^()]+)\)|\[([^\[\]]+)\]|【([^【】]+)】)',text)
+    if not m: return forms
+    left=norm(m[1]); right=norm(m[2] or m[3] or m[4])
+    if not left or not right or song_version_marker(left) or song_version_marker(right): return forms
+    def scripts(value):
+        result=set()
+        for c in value:
+            if not c.isalpha(): continue
+            prefix=unicodedata.name(c,'UNKNOWN').split()[0]
+            result.add('kana' if prefix in ('HIRAGANA','KATAKANA') else 'han' if prefix in ('CJK','IDEOGRAPHIC') else prefix.lower())
+        return result
+    a,b=scripts(left),scripts(right)
+    if a and b and (not a&b or (a=={'latin'} and b-{'latin'}) or (b=={'latin'} and a-{'latin'})):
+        forms.extend((left,right))
+    return list(dict.fromkeys(forms))
+
+def recording_title_matches(record,titles):
+    def match(a,b):
+        x,y=song_title_forms(a),song_title_forms(b)
+        if not x or not y: return False
+        if x[0]==y[0]: return True
+        if len(x)>1 and len(y)>1: return set(x[1:])==set(y[1:])
+        return bool(set(x)&set(y))
+    title=record.get('title','')
+    if any(match(t,title) for t in titles): return True
+    if song_version_marker(title): return False
+    for alias in record.get('aliases') or []:
+        name=alias.get('name','') if isinstance(alias,dict) else ''
+        if name and not song_version_marker(name) and any(match(t,name) for t in titles): return True
+    return False
+
 def recordings_for_detailed(song,artist,budget,pages=2):
-    pages = max(1,min(6,int(pages)))
-    key = ('v271-rec',norm(song),norm(artist),pages)
-    hit = getcache(key)
+    pages=max(1,min(6,int(pages)))
+    key=('v283-rec',norm(song),norm(artist),pages)
+    hit=getcache(key)
     if hit is not None: return hit,[],True
-    titles = {norm(x) for x in aliases(song,SONGS)}
-    hints = [artist] if artist else ([] if mh_budget.scope.get() else hint_artists(song))
-    queries = []
-    for title in aliases(song,SONGS):
+    titles=aliases(song,SONGS)
+    search_titles=list(dict.fromkeys(titles+[x for t in titles for x in song_title_forms(t)[1:]]))
+    hints=[artist] if artist else ([] if mh_budget.scope.get() else hint_artists(song))
+    queries=[]
+    for title in search_titles:
         for name in hints[:3]: queries.append((f'recording:"{esc(title)}" AND artist:"{esc(name)}"',0))
         for page in range(pages): queries.append((f'recording:"{esc(title)}"',page*100))
-    found,errors,success = {},[],False
+    found,errors,success={},[],False
+    exhausted=set()
     for query,offset in dict.fromkeys(queries):
+        if query in exhausted: continue
         if budget['left']<=0:
             errors.append('本次 MusicBrainz 請求額度已用完')
             break
-        data,err = mb('recording',{'query':query,'limit':100,'offset':offset},budget)
+        data,err=mb('recording',{'query':query,'limit':100,'offset':offset},budget)
         if err:
             errors.append(err)
+            if '429' in str(err) or '額度' in str(err) or '預算' in str(err): break
             continue
-        success = True
-        for rec in data.get('recordings',[]):
-            if rec.get('id') and norm(rec.get('title')) in titles and same_artist(rec,artist):
-                found[rec['id']] = rec
+        success=True
+        records=(data or {}).get('recordings',[])
+        for rec in records:
+            if rec.get('id') and recording_title_matches(rec,titles) and same_artist(rec,artist):
+                found[rec['id']]=rec
         if artist and found: break
-        if offset>0 and len(data.get('recordings',[]))<100: break
-    result = list(found.values())
+        if len(records)<100: exhausted.add(query)
+    result=list(found.values())
     if result and not errors: putcache(key,result)
     return result,errors,success
 
