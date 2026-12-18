@@ -1,4 +1,3 @@
-
 import os, re, json, time, csv, threading, unicodedata
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
@@ -108,10 +107,29 @@ def credit(entity):
     names = [x.get('name') or x['artist'].get('name','') for x in entity.get('artist-credit',[]) if isinstance(x,dict) and 'artist' in x]
     return ', '.join(dict.fromkeys(n for n in names if n)) or '未知歌手'
 
-def same_artist(entity, artist):
+def latin_name(text):
+    out=[]; latin=False
+    for c in unicodedata.normalize('NFD',norm(text)):
+        if unicodedata.category(c).startswith('M'):
+            if not latin: out.append(c)
+        else:
+            latin='LATIN' in unicodedata.name(c,'')
+            out.append(c)
+    return unicodedata.normalize('NFC',''.join(out))
+
+def artist_names(entity):
+    names=[]
+    for x in entity.get('artist-credit',[]):
+        if not isinstance(x,dict): continue
+        a=x.get('artist') or {}
+        names.extend((x.get('name',''),a.get('name','')))
+        names.extend(y.get('name','') for y in a.get('aliases') or [] if isinstance(y,dict))
+    return list(dict.fromkeys(n for n in names if n))
+
+def same_artist(entity,artist):
     if not artist: return True
-    targets = {norm(n) for n in aliases(artist,ARTISTS)}
-    return any(norm(name) in targets for x in entity.get('artist-credit',[]) if isinstance(x,dict) and 'artist' in x for name in (x.get('name',''),x['artist'].get('name','')))
+    targets={latin_name(n) for n in aliases(artist,ARTISTS)}
+    return any(latin_name(n) in targets for n in artist_names(entity))
 
 def groups_for(album, artist, budget):
     queries = ([f'releasegroup:"{esc(album)}" AND artist:"{esc(artist)}"'] if artist else []) + [f'releasegroup:"{esc(album)}"']
@@ -515,7 +533,7 @@ def song_title_forms(text):
 
 def recording_title_matches(record,titles):
     def match(a,b):
-        x,y=song_title_forms(a),song_title_forms(b)
+        x,y=[latin_name(t) for t in song_title_forms(a)],[latin_name(t) for t in song_title_forms(b)]
         if not x or not y: return False
         if x[0]==y[0]: return True
         if len(x)>1 and len(y)>1: return set(x[1:])==set(y[1:])
@@ -527,6 +545,64 @@ def recording_title_matches(record,titles):
         name=alias.get('name','') if isinstance(alias,dict) else ''
         if name and not song_version_marker(name) and any(match(t,name) for t in titles): return True
     return False
+
+def near_spelling(a,b):
+    a,b=latin_name(a),latin_name(b)
+    if a==b: return True
+    if min(len(a),len(b))<5 or not all(re.fullmatch(r'[a-z0-9]+(?: [a-z0-9]+)*',x) for x in (a,b)): return False
+    if abs(len(a)-len(b))>1: return False
+    if len(a)==len(b):
+        diff=[i for i,(x,y) in enumerate(zip(a,b)) if x!=y]
+        return len(diff)==1 or (len(diff)==2 and diff[1]==diff[0]+1 and a[diff[0]]==b[diff[1]] and a[diff[1]]==b[diff[0]])
+    if len(a)>len(b): a,b=b,a
+    i=next((i for i,(x,y) in enumerate(zip(a,b)) if x!=y),len(a))
+    return a[i:]==b[i+1:]
+
+def fuzzy_clause(field,text):
+    words=latin_name(text).split()
+    if not words or len(words)>8 or not all(re.fullmatch(r'[a-z0-9]+',w) for w in words): return f'{field}:"{esc(text)}"'
+    return '('+' AND '.join(f'{field}:{w}'+('~1' if len(w)>=4 else '') for w in words)+')'
+
+def suggest_song_candidates(song,artist,budget):
+    if budget['left']<=0: return [],['本次 MusicBrainz 請求額度已用完'],False
+    words=song.split(); pairs=[]
+    if not artist and 2<=len(words)<=6:
+        pairs=[(' '.join(words[:i]),' '.join(words[i:])) for i in range(1,len(words))]
+    attempts=[]
+    if pairs:
+        query=' OR '.join(f'(recording:"{esc(t)}" AND artist:"{esc(a)}")' for t,a in pairs)
+        attempts.append((query,pairs,False))
+    if artist or len(latin_name(song))>=6:
+        titles=list(dict.fromkeys([song]+[n for k,v in SONGS.items() if near_spelling(song,k) for n in [k]+v]))[:5]
+        query='('+' OR '.join(fuzzy_clause('recording',t) for t in titles)+')'
+        if artist: query+=' AND ('+' OR '.join(fuzzy_clause('artist',a) for a in aliases(artist,ARTISTS)[:3])+')'
+        attempts.append((query,[(t,artist) for t in titles],True))
+    found,errors,success={},[],False
+    for query,targets,fuzzy in attempts:
+        if budget['left']<=0: break
+        data,err=mb('recording',{'query':query,'limit':100,'offset':0},budget)
+        if err:
+            errors.append(str(err))
+            break
+        success=True
+        for r in (data or {}).get('recordings',[]):
+            if not r.get('id') or not r.get('title'): continue
+            for t,a in targets:
+                exact_title=recording_title_matches(r,aliases(t,SONGS))
+                exact_artist=same_artist(r,a)
+                if fuzzy:
+                    if song_version_marker(t) or song_version_marker(r['title']): continue
+                    close_title=exact_title or any(near_spelling(x,y) for x in aliases(t,SONGS) for y in song_title_forms(r['title']))
+                    close_artist=exact_artist or any(near_spelling(x,y) for x in aliases(a,ARTISTS) if x for y in artist_names(r))
+                    if not close_title or not close_artist: continue
+                elif not (exact_title and exact_artist): continue
+                candidate={'id':r['id'],'song':r['title'],'artist':credit(r),'date':r.get('first-release-date',''),'albums':rec_albums(r),'score':int(r.get('score') or 0)}
+                key=(latin_name(candidate['song']),latin_name(candidate['artist']))
+                old=found.get(key)
+                if old is None or (bool(candidate['albums']),candidate['score'])>(bool(old['albums']),old['score']): found[key]=candidate
+                break
+        if found: break
+    return sorted(found.values(),key=lambda x:(x['score'],bool(x['albums'])),reverse=True)[:20],errors,success
 
 def recordings_for_detailed(song,artist,budget,pages=2):
     pages=max(1,min(6,int(pages)))

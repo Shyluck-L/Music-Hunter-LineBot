@@ -210,17 +210,26 @@ def show_list(uid):
 def search_song(uid,title,artist='',action='song_info',detail='',raw=''):
     clear(uid,'song',title)
     if not title: return tell(uid,'請輸入歌名或歌名 by 歌手。')
-    items,errors,success=lyrics.song_candidates(title,artist,{'left':12},pages=2)
+    budget={'left':12}
+    items,errors,success=lyrics.song_candidates(title,artist,budget,pages=2)
     print(f'[SongSearch] candidates={len(items)} success={success} errors={errors}',flush=True)
-    # No pre-emptive LLM/Tavily. Only use known exact/alias title/artist results.
     items=[song_ref(x) for x in items if x.get('id') and x.get('song') and x.get('artist')]
     if not items:
         update(uid,search_mode='idle',last_query=title)
-        if not artist and success and not errors:
-            data,err=music.mb('artist',{'query':f'artist:"{music.esc(title)}"','limit':20},{'left':2})
-            exact=[x for x in (data or {}).get('artists',[]) if x.get('id') and core.norm(x.get('name'))==core.norm(title)]
-            if len(exact)==1:
-                update(uid,clarification='artist',clarify_title=title,artist_candidate=exact[0]); return tell(uid,f'找到同名歌手 {title}。你想查歌曲還是專輯？')
+        if success and not errors:
+            if not artist:
+                data,err=music.mb('artist',{'query':f'artist:"{music.esc(title)}"','limit':20},budget)
+                exact=[x for x in (data or {}).get('artists',[]) if x.get('id') and music.latin_name(x.get('name'))==music.latin_name(title)]
+                if len(exact)==1:
+                    update(uid,clarification='artist',clarify_title=title,artist_candidate=exact[0]); return tell(uid,f'找到同名歌手 {title}。你想查歌曲還是專輯？')
+                if err: errors.append(str(err))
+            if not errors and budget['left']>0:
+                hits,extra,_=music.suggest_song_candidates(title,artist,budget)
+                errors.extend(extra)
+                print(f'[SongSearchFallback] candidates={len(hits)} errors={extra}',flush=True)
+                if hits:
+                    tell(uid,'找到可能相符的歌曲，請先選擇確認。')
+                    return list_set(uid,'song',[song_ref(x) for x in hits],title,action,detail)
         return tell(uid,('音樂資料庫暫時未能完整查詢。' if errors or not success else '目前未找到相符的歌曲。')+'可補充歌手、輸入「搜尋專輯」，或重新查詢。')
     if len(items)==1:
         if activate_song(uid,items[0]): return song_action(uid,action,detail,raw)
