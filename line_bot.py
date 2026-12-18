@@ -194,23 +194,21 @@ def validate_cards(messages):
     return out
 
 def make_pages(messages):
-    messages = messages or split_text('暫時沒有結果。')
-    pages = []
+    messages=messages or split_text('暫時沒有結果。')
+    pages=[]
     while len(messages)>5:
-        pages.append(messages[:4]+split_text('結果尚未顯示完畢，請輸入「下一頁結果」。'))
-        messages = messages[4:]
+        marker=quick_actions(split_text('結果尚未顯示完畢，請輸入「下一頁結果」。'),service.result_options(has_next=True))
+        pages.append(messages[:4]+marker)
+        messages=messages[4:]
     pages.append(messages)
     return pages
 
-def quick_actions(messages):
-    out = [dict(m) for m in messages]
-    if out[-1].get('quickReply'): return out
-    text = str(out[-1].get('text') or '')
-    options = []
-    if '下一頁結果' in text: options.append(('下一頁結果','下一頁結果'))
-    if '查看上次結果' in text: options.append(('查看上次結果','查看上次結果'))
-    options.append(('重新查詢 /0','/0'))
-    out[-1]['quickReply'] = {'items':[{'type':'action','action':{'type':'message','label':label,'text':value}} for label,value in options]}
+def quick_actions(messages,items=None):
+    out=[dict(m) for m in messages]
+    if items is not None:
+        out[-1]['quickReply']={'items':items}
+    elif not out[-1].get('quickReply'):
+        out[-1]['quickReply']={'items':service.result_options()}
     return out
 
 def send_reply(token,messages,started):
@@ -219,20 +217,20 @@ def send_reply(token,messages,started):
         return "failed"
     if not 1<=len(messages)<=5: raise ValueError('每次 Reply 只能有 1 至 5 則訊息')
     try:
-        r = line_post('/message/reply',{'replyToken':token,'messages':quick_actions(messages)})
+        r=line_post('/message/reply',{'replyToken':token,'messages':quick_actions(messages)})
         if r.ok: return "ok"
         app.logger.warning('LINE Reply 失敗 HTTP %s',r.status_code)
-        # 明確被拒絕的 Flex 才能嘗試文字提示；不重送不確定的網路請求。
         if r.status_code==400 and any(x.get('type')=='flex' for x in messages):
-            try: details = r.json()
-            except ValueError: details = {}
-            reason = str(details.get('message') or '').lower()
-            detail = details.get('details') or []
-            invalid = 'message object' in reason or any(isinstance(d,dict) and str(d.get('property') or '').startswith('messages') for d in detail)
+            try: details=r.json()
+            except ValueError: details={}
+            reason=str(details.get('message') or '').lower()
+            detail=details.get('details') or []
+            invalid='message object' in reason or any(isinstance(d,dict) and str(d.get('property') or '').startswith('messages') for d in detail)
             if invalid:
                 if time.monotonic()-started<REPLY_LIMIT:
                     try:
-                        retry = line_post('/message/reply',{'replyToken':token,'messages':quick_actions(split_text('卡片格式暫時無法顯示。請輸入「查看上次結果」取得文字版。'))})
+                        fallback=quick_actions(split_text('卡片格式暫時無法顯示。請輸入「查看上次結果」取得文字版。'),service.result_options(retrieve=True))
+                        retry=line_post('/message/reply',{'replyToken':token,'messages':fallback})
                         app.logger.info('LINE 文字提示 HTTP %s',retry.status_code)
                     except requests.RequestException: pass
                 return "invalid_flex"
@@ -246,21 +244,32 @@ def loading(uid):
         line_post('/chat/loading/start',{'chatId':uid,'loadingSeconds':40},(1.5,2.5))
     except requests.RequestException: pass
 
-def quick_reply(token,text,started):
-    threading.Thread(target=send_reply,args=(token,split_text(text),started),daemon=True).start()
+def quick_reply(token,text,started,items=None):
+    messages=quick_actions(split_text(text),items)
+    threading.Thread(target=send_reply,args=(token,messages,started),daemon=True).start()
+
+def show_help(uid,token,started):
+    retrieve=has_next=False
+    with jobs_lock: j=jobs.get(uid)
+    if j:
+        with j.lock:
+            retrieve=not j.cancelled and (not j.done or time.monotonic()-j.finished<=RESULT_TTL)
+            has_next=retrieve and j.done and not j.sending and 0<j.next_page<len(j.pages)
+    return quick_reply(token,HELP,started,service.help_options(retrieve,has_next))
 
 def deadline_reply(j):
     with j.lock:
         if j.claimed or j.cancelled: return
-        j.claimed,j.sending = True,True
+        j.claimed,j.sending=True,True
     try:
         if j.cancelled: return
-        send_reply(j.token,split_text('這次查詢需要較長時間，仍在背景處理。\n請稍後輸入「查看上次結果」，不必重新搜尋。'),j.started)
+        messages=quick_actions(split_text('這次查詢需要較長時間，仍在背景處理。\n請稍後輸入「查看上次結果」，不必重新搜尋。'),service.result_options(retrieve=True))
+        send_reply(j.token,messages,j.started)
     finally:
-        with j.lock: j.sending = False
+        with j.lock: j.sending=False
 
 def run_job(j):
-    local.job = j
+    local.job=j
     budget_token=mh_budget.bind(j.actor or j.uid,check_job)
     try:
         try:
@@ -272,7 +281,7 @@ def run_job(j):
             if j.gemini_failed: collect_text(j.uid,'部分 Gemini 功能暫時無法使用；結果可能不完整，可稍後再試。')
             if mh_budget.denied(): collect_text(j.uid,'部分功能已達本次免費查詢預算，保留已取得的結果。')
             service.decorate_cards(j.uid,j.messages)
-            try: j.messages = validate_cards(j.messages)
+            try: j.messages=validate_cards(j.messages)
             except JobExpired: pass
         except JobExpired:
             collect_text(j.uid,'查詢已達處理時間上限。部分結果可能不完整，請稍後重試或提供更明確的歌曲／專輯資訊。')
@@ -281,21 +290,21 @@ def run_job(j):
             collect_text(j.uid,'查詢時發生問題，請稍後再試。')
         with j.lock:
             if j.cancelled: return
-            j.pages = service.decorate_pages(j.uid,make_pages(j.messages.copy()))
-            j.done,j.finished = True,time.monotonic()
-            immediate = not j.claimed
+            j.pages=service.decorate_pages(j.uid,make_pages(j.messages.copy()))
+            j.done,j.finished=True,time.monotonic()
+            immediate=not j.claimed
             if immediate:
-                j.claimed,j.sending = True,True
+                j.claimed,j.sending=True,True
                 j.timer.cancel()
         if not immediate: return
         try:
             if j.cancelled: return
-            status = send_reply(j.token,j.pages[0],j.started)
+            status=send_reply(j.token,j.pages[0],j.started)
             with j.lock:
-                if status=="ok": j.next_page = 1
-                elif status=="invalid_flex": j.pages = make_pages([t for m in j.messages for t in as_text(m)])
+                if status=="ok": j.next_page=1
+                elif status=="invalid_flex": j.pages=make_pages([t for m in j.messages for t in as_text(m)])
         finally:
-            with j.lock: j.sending = False
+            with j.lock: j.sending=False
     except JobCancelled: pass
     finally:
         app.logger.info('V2.8 action=%s elapsed=%.2fs requests=%s',j.kind,time.monotonic()-j.started,mh_budget.snapshot())
@@ -304,51 +313,49 @@ def run_job(j):
         slots.release()
 
 def get_result(uid,token,started,next_only=False):
-    with jobs_lock: j = jobs.get(uid)
+    with jobs_lock: j=jobs.get(uid)
     if not j:
         quick_reply(token,'沒有可查看的上次結果。請先搜尋歌曲或專輯。',started)
         return
     with j.lock:
         if not j.done or j.sending:
-            quick_reply(token,'上一筆查詢仍在處理或傳送中，請稍後再輸入「查看上次結果」。',started)
+            quick_reply(token,'上一筆查詢仍在處理或傳送中，請稍後再輸入「查看上次結果」。',started,service.result_options(retrieve=True))
             return
         if time.monotonic()-j.finished>RESULT_TTL:
             quick_reply(token,'上次結果已過期，請重新搜尋。',started)
             return
-        index = j.next_page if next_only else 0
+        index=j.next_page if next_only else 0
         if index>=len(j.pages):
             quick_reply(token,'結果已全部顯示。',started)
             return
-        j.sending = True
-        page = j.pages[index]
+        j.sending=True
+        page=j.pages[index]
     def deliver():
         try:
             if j.cancelled: return
-            status = send_reply(token,page,started)
+            status=send_reply(token,page,started)
             with j.lock:
-                if status=="ok": j.next_page = index+1
+                if status=="ok": j.next_page=index+1
                 elif status=="invalid_flex":
-                    j.pages = make_pages([t for m in j.messages for t in as_text(m)])
-                    j.next_page = 0
+                    j.pages=make_pages([t for m in j.messages for t in as_text(m)])
+                    j.next_page=0
         finally:
-            with j.lock: j.sending = False
+            with j.lock: j.sending=False
     threading.Thread(target=deliver,daemon=True).start()
 
 def submit(uid,token,kind,data,private,started,actor=None):
-    # 同一聊天室一次只處理一筆，避免連續對話狀態被平行工作覆蓋。
     with jobs_lock:
-        now = time.monotonic()
+        now=time.monotonic()
         for key,j in list(jobs.items()):
             with j.lock:
                 if j.done and not j.sending and now-j.finished>RESULT_TTL: jobs.pop(key,None)
-        old = jobs.get(uid)
+        old=jobs.get(uid)
         if old:
-            with old.lock: busy = not old.done or old.sending
+            with old.lock: busy=not old.done or old.sending
             if busy:
-                # 新明確的搜尋／模式可取消舊工作；非明確追問不擅自中斷。
                 explicit=kind=='message' and (service.router.literal(str(data)) or re.match(r'^(?:/[123](?:\s|$)|搜尋歌曲|搜尋專輯|歌詞尋歌)',str(data)))
                 if not explicit:
-                    quick_reply(token,'上一筆查詢尚未完成，請稍候。完成後可輸入「查看上次結果」。',started)
+                    quick_reply(token,'上一筆查詢尚未完成，請稍候。完成後可輸入「查看上次結果」。',started,service.result_options(retrieve=True))
                     return
                 with old.lock:
                     old.cancelled,old.claimed=True,True
@@ -357,10 +364,10 @@ def submit(uid,token,kind,data,private,started,actor=None):
             quick_reply(token,'目前查詢較多，請稍後再試。',started)
             return
         service.invalidate(uid)
-        j = Job(uid,token,started,kind,data,private,actor or uid)
-        jobs[uid] = j
-        j.timer = threading.Timer(max(0,REPLY_WAIT-(now-started)),deadline_reply,args=(j,))
-        j.timer.daemon = True
+        j=Job(uid,token,started,kind,data,private,actor or uid)
+        jobs[uid]=j
+        j.timer=threading.Timer(max(0,REPLY_WAIT-(now-started)),deadline_reply,args=(j,))
+        j.timer.daemon=True
         j.timer.start()
         threading.Thread(target=run_job,args=(j,),daemon=True).start()
 
@@ -741,30 +748,31 @@ def callback():
 
 @handler.add(MessageEvent,message=TextMessageContent)
 def on_message(event):
-    started = time.monotonic()
+    started=time.monotonic()
     if not core.accept_event(event): return
-    raw = (event.message.text or '').strip()
-    uid,private,actor = chat_id(event)
-    token = getattr(event,'reply_token',None)
+    raw=(event.message.text or '').strip()
+    uid,private,actor=chat_id(event)
+    token=getattr(event,'reply_token',None)
     if not raw or not uid or not token: return
-    cmd = core.norm(raw)
+    cmd=core.norm(raw)
     if cmd in ('/0','清空對話','重新開始','重置對話','重新查詢'): return reset_chat(uid,token,started)
-    if cmd in ('help','幫助','使用說明'): return quick_reply(token,HELP,started)
+    if cmd in ('help','幫助','使用說明'): return show_help(uid,token,started)
     if cmd in ('查看上次結果','上次結果','查看結果'): return get_result(uid,token,started)
     if cmd=='下一頁結果': return get_result(uid,token,started,True)
     submit(uid,token,'message',raw,private,started,actor)
 
 @handler.add(PostbackEvent)
 def on_postback(event):
-    started = time.monotonic()
+    started=time.monotonic()
     if not core.accept_event(event): return
-    uid,private,actor = chat_id(event)
-    data = getattr(event.postback,'data','') or ''
-    token = getattr(event,'reply_token',None)
+    uid,private,actor=chat_id(event)
+    data=getattr(event.postback,'data','') or ''
+    token=getattr(event,'reply_token',None)
     if not uid or not token: return
     result=service.resolve_postback(uid,data)
     if result:
         kind,value=result
+        if kind=='message' and core.norm(value) in ('help','幫助','使用說明'): return show_help(uid,token,started)
         return submit(uid,token,kind,value,private,started,actor)
     quick_reply(token,'此按鈕已失效或不屬於目前查詢。請重新選擇。',started)
 

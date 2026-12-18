@@ -56,9 +56,16 @@ def initial_options():
 def initial_message(text=WELCOME):
     return [{'type':'text','text':text,'quickReply':{'items':initial_options()}}]
 
-def options(uid,state,text=''):
-    if '下一頁結果' in text: return [quick('下一頁結果','下一頁結果'),quick('重新查詢 /0','/0')]
-    if '查看上次結果' in text: return [quick('查看上次結果','查看上次結果'),quick('重新查詢 /0','/0')]
+def result_options(retrieve=False,has_next=False):
+    items=[]
+    if retrieve: items.append(quick('查看上次結果','查看上次結果'))
+    if has_next: items.append(quick('下一頁結果','下一頁結果'))
+    return items+[quick('重新查詢 /0','/0')]
+
+def help_options(retrieve=False,has_next=False):
+    return [quick(a,a) for a in ('搜尋歌曲','搜尋專輯','歌詞尋歌')]+result_options(retrieve,has_next)
+
+def options(uid,state):
     pending=state.get('clarification')
     if pending=='keyword': pairs=[('搜尋同名歌曲','確認搜尋歌曲'),('查音樂資訊','確認音樂資訊')]
     elif pending=='versions': pairs=[('歌曲版本','確認歌曲版本'),('專輯版本','確認專輯版本')]
@@ -74,7 +81,7 @@ def options(uid,state,text=''):
         if state.get('bonus_text'): pairs.append(('詳細版本','詳細版本'))
         if state.get('history'): pairs.append(('返回','返回'))
         if state.get('active_list')=='release': pairs.append(('查看更多','查看更多'))
-    else: pairs=[('搜尋歌曲','搜尋歌曲'),('搜尋專輯','搜尋專輯'),('歌詞尋歌','歌詞尋歌'),('使用說明','使用說明')]
+    else: return initial_options()+result_options()
     return [quick(a,b,uid) for a,b in pairs[:12]]+[quick('重新查詢 /0','/0')]
 
 def decorate_cards(uid,messages):
