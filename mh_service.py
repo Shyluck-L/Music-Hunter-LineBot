@@ -211,6 +211,7 @@ def search_song(uid,title,artist='',action='song_info',detail='',raw=''):
     clear(uid,'song',title)
     if not title: return tell(uid,'請輸入歌名或歌名 by 歌手。')
     items,errors,success=lyrics.song_candidates(title,artist,{'left':12},pages=2)
+    print(f'[SongSearch] candidates={len(items)} success={success} errors={errors}',flush=True)
     # No pre-emptive LLM/Tavily. Only use known exact/alias title/artist results.
     items=[song_ref(x) for x in items if x.get('id') and x.get('song') and x.get('artist')]
     if not items:
