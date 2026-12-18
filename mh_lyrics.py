@@ -123,25 +123,15 @@ def translate_lyrics(lines):
 #     return output
 
 def find_lyrics(song,artist,album=''):
-    from difflib import SequenceMatcher
     if not mh_budget.permit('lrclib'):
         return None,[],'LRCLIB 查詢預算已達上限，請稍後再試。'
     try:
         params={'track_name':song,'artist_name':artist}
-        if album:
-            params['album_name']=album
-        response=requests.get(
-            LRCLIB+'/api/search',
-            params=params,
-            headers=HEADERS,
-            timeout=(3,7)
-        )
+        response=requests.get(LRCLIB+'/api/search',params=params,headers=HEADERS,timeout=(3,7))
         if response.status_code==429:
             raw=response.headers.get('Retry-After','60')
-            try:
-                delay=int(raw)
-            except (TypeError,ValueError):
-                delay=60
+            try: delay=int(raw)
+            except (TypeError,ValueError): delay=60
             mh_budget.rate_limited('lrclib',delay)
             return None,[],'LRCLIB 暫時限流，請稍後再試。'
         if not response.ok:
@@ -151,66 +141,12 @@ def find_lyrics(song,artist,album=''):
             return None,[],'LRCLIB 資料格式異常。'
     except (requests.RequestException,ValueError):
         return None,[],'LRCLIB 暫時無法連線。'
-
     records=[x for x in records[:50] if isinstance(x,dict) and str(x.get('id','')).isdigit()]
-    if album:
-        records=[x for x in records if compact(x.get('albumName'))==compact(album)]
-
-    eligible=[]
     for record in records:
-        item,lines=choose_lyrics([record],song,artist,album)
-        if item:
-            rank=(
-                compact(item.get('trackName'))==compact(song),
-                compact(item.get('artistName'))==compact(artist),
-                bool(album and compact(item.get('albumName'))==compact(album))
-            )
-            eligible.append((rank,item,lines))
-
-    if not eligible:
-        return None,[],'找不到歌名、歌手及已知專輯相符的歌詞。'
-
-    best_rank=max(x[0] for x in eligible)
-    candidates=[x[1] for x in eligible if x[0]==best_rank]
-    record,lines=choose_lyrics(candidates,song,artist,album)
-
-    if record is None:
-        return None,[],'目前無法確認適合的歌詞資料。'
-
-    def normalize_lines(text_lines):
-        return [
-            compact(line) for line in text_lines
-            if compact(line) and not re.fullmatch(
-                r'\s*\[(?:verse|chorus|pre-chorus|post-chorus|bridge|intro|outro|hook|refrain|interlude)\b.*\]\s*',
-                line,
-                re.I
-            )
-        ]
-
-    base_lines=normalize_lines(lines)
-    base_text=''.join(base_lines)
-    base_set=set(base_lines)
-
-    for candidate in candidates:
-        other_lines=normalize_lines(lyric_lines(candidate))
-        other_text=''.join(other_lines)
-        other_set=set(other_lines)
-
-        if base_text==other_text:
-            continue
-        if base_set and base_set==other_set:
-            continue
-        if not base_text or not other_text:
-            return None,[],'搜尋結果包含不同錄音或歌詞版本，無法可靠判定。'
-
-        similarity=SequenceMatcher(
-            None,base_text,other_text,autojunk=False
-        ).ratio()
-
-        if similarity<0.92:
-            return None,[],'找到內容差異較大的歌詞版本，請貼上想翻譯的原文片段。'
-
-    return record,lines,None
+        item,lines=choose_lyrics([record],song,artist,'')
+        if item and (lines or item.get('instrumental')):
+            return item,lines,None
+    return None,[],'找不到歌名與歌手相符的歌詞。'
 
 def show_lyrics(uid,song='',artist='',original_only=False):
     state=core.get_state(uid)
