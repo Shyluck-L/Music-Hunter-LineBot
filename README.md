@@ -5,8 +5,7 @@
 ## 使用入口
 
 - [MUlab 主網站](https://shyluck-l.github.io/Music-Hunter-LineBot/)
-- [AI Music Hunter 使用說明](https://shyluck-l.github.io/Music-Hunter-LineBot/linebot/)
-- [Music Hunter LINE Bot](https://lin.ee/sPpXLVu)
+- [AI Music Hunter](https://shyluck-l.github.io/Music-Hunter-LineBot/linebot/)
 
 ## 主要功能
 
