@@ -1,9 +1,10 @@
-
 .env
 .env.*
 !.env.example
+lyrics_rights.json
 __pycache__/
 *.pyc
 .venv/
 venv/
 flagged/
+.pytest_cache/

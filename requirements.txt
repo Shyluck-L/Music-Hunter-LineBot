@@ -1,8 +1,7 @@
-
-flask
-gunicorn
+Flask>=3.0,<4
 line-bot-sdk>=3,<4
-python-dotenv
-requests
-gradio
-google-genai
+requests>=2.31,<3
+python-dotenv>=1,<2
+google-genai>=1,<2
+gradio>=5,<7
+gunicorn>=22,<24

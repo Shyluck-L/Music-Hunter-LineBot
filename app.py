@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 from pathlib import Path
 from urllib.parse import urlencode
 import requests
+import mh_budget
 import gradio as gr
 from dotenv import load_dotenv
 from google import genai
@@ -75,6 +76,7 @@ def mb(path, params, budget):
             if hit is not None: return hit, None
             wait = 1.3-(time.monotonic()-last_mb)
             if wait > 0: time.sleep(wait)
+            if not mh_budget.permit('musicbrainz'): return None, 'MusicBrainz 免費查詢預算已達上限'
             budget['left'] -= 1
             last_mb = time.monotonic()
             try:
@@ -85,12 +87,15 @@ def mb(path, params, budget):
                     putcache(key, data)
                     return data, None
                 last_error = f'HTTP {response.status_code}'
+                if response.status_code == 429:
+                    mh_budget.rate_limited('musicbrainz')
+                    return None, last_error
                 if response.status_code not in RETRYABLE_HTTP: return None, last_error
                 raw_delay = response.headers.get('Retry-After','') if response.status_code == 429 else ''
                 try: pause = min(4.0,max(0.0,float(raw_delay)))
                 except (TypeError,ValueError): pause = 0
             except (requests.RequestException,ValueError) as exc:
-                print('MusicBrainz:',repr(exc))
+                print('MusicBrainz:',type(exc).__name__)
                 last_error = '連線或資料異常'
         if attempt < 2 and budget['left'] > 0:
             time.sleep(max(pause,min(4.0,1.5*(attempt+1))))
@@ -341,26 +346,32 @@ def release_kind(r):
     if re.search(r'\blive\b|karaoke|\bremix\b|\btribute\b',title): return 'special'
     return 'deluxe' if DELUXE.search(title) else 'standard'
 
-def bonus_result(group,releases,related,budget):
+def bonus_result(group,releases,related,budget,country=""):
     valid = [r for r in releases if r.get('id') and 2<=(r.get('count') or 0)<=60 and r.get('official') and release_kind(r)!='special']
     if not valid:
         return '**Bonus Tracks：** 目前缺乏可比較的正式發行版本，無法判定有無額外曲目。'
     plain = [r for r in valid if release_kind(r)=='standard']
     if not plain:
         return '**Bonus Tracks：** 尚未找到可確認的原始版本，無法可靠比較。'
-    minimum = min(r['count'] for r in plain)
+    group_date=group.get('first-release-date') or ''
+    dated=[r for r in plain if r.get('date') and norm(r.get('title'))==norm(group.get('title'))]
+    if not group_date or not dated:
+        return '**Bonus Tracks：** 缺少可確認的原版發行日期，無法可靠比較。'
+    originals_pool=[r for r in dated if str(r.get('date'))[:4]==str(group_date)[:4]]
+    if not originals_pool:
+        return '**Bonus Tracks：** 尚未找到首發年份的正式標準版本，無法可靠比較。'
     def rank(r):
         country = (r.get('country') or '').upper()
         locale = 0 if country in ('US','GB','XW','XE','CA','AU') else 2 if country=='JP' else 1
         return (locale,r.get('date') or '9999',r.get('count') or 999)
-    originals = sorted([r for r in plain if r['count']==minimum],key=rank)
+    originals = sorted(originals_pool,key=lambda r:(r.get('date') or '9999',rank(r)))
     orig,base = best_tracks(originals,budget,reserve=2,attempts=min(4,len(originals)))
     if not orig:
         return '**Bonus Tracks：** 找到了原始版本，但暫時無法取得完整曲目，無法可靠比較。'
-    longer = [r for r in valid if r['id']!=orig['id'] and r['count']>len(base)]
+    longer = [r for r in valid if r['id']!=orig['id'] and r['count']>=len(base) and (not country or r.get('country')==country)]
     longer.sort(key=lambda r:(release_kind(r)!='deluxe',rank(r),-r['count']))
     if not longer:
-        return '**Bonus Tracks：** 目前未查到比原版曲目更多的正式發行紀錄。\n\n*資料不足不代表官方從未發行 Bonus Tracks。*'
+        return '**Bonus Tracks：** 目前未查到可供比較的其他正式發行紀錄。\n\n*資料不足不代表官方從未發行 Bonus Tracks。*'
     verified = []
     for r in longer[:12]:
         if budget['left']<=0: break
@@ -372,7 +383,7 @@ def bonus_result(group,releases,related,budget):
         if new or alternate: verified.append((r,tracks,new,alternate))
         if len(verified)>=8: break
     if not verified:
-        return '**Bonus Tracks：** 發現曲目數不同的發行版本，但目前無法證實額外收錄曲目。\n\n*不會只根據曲目數差異推斷新增歌曲。*'
+        return '**Bonus Tracks：** 已取得其他發行紀錄，但目前無法證實額外或替代收錄曲目。\n\n*不會只根據曲目數差異推斷新增歌曲。*'
 
     def version_name(r):
         details = []
@@ -476,7 +487,7 @@ def hint_artists(song):
         putcache(key,found[:3])
         return found[:3]
     except Exception as e:
-        print('Artist hints:',repr(e))
+        print('Artist hints:',type(e).__name__)
         return []
 
 def recordings_for_detailed(song,artist,budget,pages=2):
@@ -485,7 +496,7 @@ def recordings_for_detailed(song,artist,budget,pages=2):
     hit = getcache(key)
     if hit is not None: return hit,[],True
     titles = {norm(x) for x in aliases(song,SONGS)}
-    hints = [artist] if artist else hint_artists(song)
+    hints = [artist] if artist else ([] if mh_budget.scope.get() else hint_artists(song))
     queries = []
     for title in aliases(song,SONGS):
         for name in hints[:3]: queries.append((f'recording:"{esc(title)}" AND artist:"{esc(name)}"',0))
@@ -527,7 +538,7 @@ def rec_albums(rec):
 def song_candidates(song,artist='',budget=None,pages=2):
     budget = budget if budget is not None else {'left':12}
     records,errors,success = recordings_for_detailed(song,artist,budget,pages=pages)
-    hints = {norm(x) for x in ([artist] if artist else hint_artists(song))}
+    hints = {norm(artist)} if artist else set()
     grouped = {}
     for r in records:
         singer = credit(r)
@@ -591,13 +602,15 @@ def song_result(song,artist='',budget=None,buy=False,offset=0):
 def gemini(prompt):
     for i in range(2):
         try:
+            if not mh_budget.permit('gemini'): raise RuntimeError('Gemini 免費查詢預算已達上限')
             r = client.models.generate_content(model=MODEL,contents=prompt,config={'response_mime_type':'application/json'})
             result = json.loads(r.text or '{}')
             if not isinstance(result,dict): raise ValueError('Invalid JSON')
             return result
         except Exception as e:
-            print('Gemini:',repr(e))
+            print('Gemini:',type(e).__name__)
             code = getattr(e,'code',None)
+            if str(code)=='429': mh_budget.rate_limited('gemini')
             if i==0 and (code in (500,502,503,504) or any(x in str(e) for x in ('503','502','500'))):
                 time.sleep(2)
                 continue
@@ -635,13 +648,15 @@ def tavily_search(query):
     hit = getcache(key)
     if hit is not None: return hit
     try:
+        if not mh_budget.permit('tavily'): return []
         r = requests.post('https://api.tavily.com/search',headers={'Authorization':f'Bearer {TAVILY_KEY}'},json={'query':query,'search_depth':'basic','max_results':5,'include_answer':False,'include_raw_content':False},timeout=20)
+        if r.status_code==429: mh_budget.rate_limited('tavily'); return []
         r.raise_for_status()
         result = r.json().get('results',[])
-        putcache(key,result)
+        if result: putcache(key,result)
         return result
     except (requests.RequestException,ValueError) as e:
-        print('Tavily:',repr(e))
+        print('Tavily:',type(e).__name__)
         return []
 
 def lyrics_result(p):
@@ -752,7 +767,7 @@ def search(text):
             putcache(key,(output,debug))
         return output,debug
     except Exception as e:
-        print('Search error:',repr(e))
+        print('Search error:',type(e).__name__)
         return '搜尋時發生問題，請稍後再試。',debug
 
 def save_flag(query,output,debug):

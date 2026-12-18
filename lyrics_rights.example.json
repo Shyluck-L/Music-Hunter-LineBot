@@ -1,0 +1,13 @@
+[
+  {
+    "recording_id": "REPLACE_WITH_MUSICBRAINZ_RECORDING_ID",
+    "source": "lrclib",
+    "source_id": "REPLACE_WITH_LRCLIB_NUMERIC_ID",
+    "verified": false,
+    "evidence": "REPLACE_WITH_ACTUAL_AUTHORIZATION_REFERENCE",
+    "rights_version": "1",
+    "territory": "worldwide",
+    "expires_at": "2099-01-01T00:00:00Z",
+    "permissions": ["reproduce", "provide_original", "translate", "provide_translation", "send_to_translation_service", "cache"]
+  }
+]

@@ -1,0 +1,42 @@
+test_album_and_song_navigation (test_v28.Integration.test_album_and_song_navigation) ... ok
+test_album_artist_does_not_replace_song (test_v28.Integration.test_album_artist_does_not_replace_song) ... ok
+test_album_basic_does_not_fetch_editions (test_v28.Integration.test_album_basic_does_not_fetch_editions) ... ok
+test_authorized_original_and_translation_cache (test_v28.Integration.test_authorized_original_and_translation_cache) ... ok
+test_background_result (test_v28.Integration.test_background_result) ... ok
+test_bpm_no_llm (test_v28.Integration.test_bpm_no_llm) ... ok
+test_direct_album_bonus (test_v28.Integration.test_direct_album_bonus) ... ok
+test_duplicate_webhook (test_v28.Integration.test_duplicate_webhook) ... ok
+test_group_isolation (test_v28.Integration.test_group_isolation) ... ok
+test_help_keeps_entity (test_v28.Integration.test_help_keeps_entity) ... ok
+test_invalid_flex_fallback (test_v28.Integration.test_invalid_flex_fallback) ... Flex 驗證失敗，改為文字
+ok
+test_long_result (test_v28.Integration.test_long_result) ... ok
+test_lyrics_candidate_direct (test_v28.Integration.test_lyrics_candidate_direct) ... ok
+test_new_search_failure_no_old_song (test_v28.Integration.test_new_search_failure_no_old_song) ... ok
+test_ordinal_paging_stable (test_v28.Integration.test_ordinal_paging_stable) ... ok
+test_out_of_range_hidden (test_v28.Integration.test_out_of_range_hidden) ... ok
+test_pasted_translation (test_v28.Integration.test_pasted_translation) ... ok
+test_pending_action_bpm (test_v28.Integration.test_pending_action_bpm) ... ok
+test_reply_failure_retrievable (test_v28.Integration.test_reply_failure_retrievable) ... LINE Reply 連線失敗：Timeout
+ok
+test_reset_blocks_old_write (test_v28.Integration.test_reset_blocks_old_write) ... ok
+test_reset_cancels (test_v28.Integration.test_reset_cancels) ... ok
+test_rights_group_block (test_v28.Integration.test_rights_group_block) ... ok
+test_search_mode_short (test_v28.Integration.test_search_mode_short) ... ok
+test_stale_postback (test_v28.Integration.test_stale_postback) ... ok
+test_title_with_de (test_v28.Integration.test_title_with_de) ... ok
+test_unlicensed_lyrics_no_network (test_v28.Integration.test_unlicensed_lyrics_no_network) ... ok
+test_version_selection_and_purchase (test_v28.Integration.test_version_selection_and_purchase) ... ok
+test_access (test_v28.Policies.test_access) ... ok
+test_bonus_actual_track_comparison (test_v28.Policies.test_bonus_actual_track_comparison) ... ok
+test_budget_and_429 (test_v28.Policies.test_budget_and_429) ... ok
+test_no_verified_standard (test_v28.Policies.test_no_verified_standard) ... ok
+test_rights_fail_closed (test_v28.Policies.test_rights_fail_closed) ... ok
+test_cases (test_v28.RouterTests.test_cases) ... ok
+test_long_lyric (test_v28.RouterTests.test_long_lyric) ... ok
+test_named_album_artist (test_v28.RouterTests.test_named_album_artist) ... ok
+
+----------------------------------------------------------------------
+Ran 35 tests in 0.170s
+
+OK

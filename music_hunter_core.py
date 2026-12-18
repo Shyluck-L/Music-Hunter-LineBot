@@ -3,6 +3,7 @@ import os, re, json, time, queue, base64, threading
 from pathlib import Path
 from urllib.parse import urlencode
 import requests
+import mh_budget
 from flask import Flask, request, abort, send_file
 from dotenv import load_dotenv
 from linebot.v3 import WebhookHandler
@@ -141,6 +142,7 @@ def cover(kind,mbid):
     with image_lock:
         if key in images and time.time()-images[key][0]<7200: return images[key][1]
     result = fallback
+    if not mh_budget.permit('cover'): return fallback
     try:
         with http.get(f'https://coverartarchive.org/{kind}/{mbid}/front-500',timeout=5,stream=True) as r:
             if r.ok and r.url.startswith('https://') and r.headers.get('Content-Type','').startswith('image/'):
@@ -148,7 +150,7 @@ def cover(kind,mbid):
     except requests.RequestException: pass
     with image_lock:
         if len(images)>400: images.clear()
-        images[key] = (time.time(),result)
+        if result and result!=fallback: images[key] = (time.time(),result)
     return result
 
 def album_card(name,artist='',gid='',date='',rows=None,actions=None):

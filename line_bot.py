@@ -1,4 +1,5 @@
-import os, re, json, time, threading
+import os, re, json, time, threading, sys
+import mh_budget
 from difflib import SequenceMatcher
 from dataclasses import dataclass, field
 from functools import wraps
@@ -32,6 +33,7 @@ class Job:
     kind: str
     data: object
     private: bool
+    actor: str = ''
     messages: list = field(default_factory=list)
     pages: list = field(default_factory=list)
     next_page: int = 0
@@ -69,6 +71,7 @@ def bounded_gemini(prompt):
     for i in range(2):
         check_job()
         try:
+            if not mh_budget.permit('gemini'): raise RuntimeError('Gemini 免費查詢預算已達上限')
             r = music.client.models.generate_content(model=music.MODEL,contents=prompt,config={
                 'response_mime_type':'application/json','http_options':{'timeout':10000,'retry_options':{'attempts':1}}})
             result = json.loads(r.text or '{}')
@@ -76,6 +79,7 @@ def bounded_gemini(prompt):
             return result
         except Exception as e:
             code = getattr(e,'code',None) or getattr(e,'status_code',None)
+            if str(code)=='429': mh_budget.rate_limited('gemini')
             transient = str(code) in ('500','502','503','504') or bool(re.search(r'\b(?:500|502|503|504)\b|timed?\s*out|timeout',str(e),re.I))
             app.logger.warning('Gemini attempt %s failed: %s (%s)',i+1,type(e).__name__,code)
             if i==0 and transient:
@@ -177,6 +181,8 @@ def validate_cards(messages):
         if message.get('type')=='flex':
             check_job()
             try:
+                if not mh_budget.permit('line_validate'):
+                    out.extend(as_text(message)); continue
                 r = line_post('/message/validate/reply',{'messages':[message]},(1.5,2.5))
                 if r.status_code==400:
                     app.logger.warning('Flex 驗證失敗，改為文字')
@@ -198,6 +204,7 @@ def make_pages(messages):
 
 def quick_actions(messages):
     out = [dict(m) for m in messages]
+    if out[-1].get('quickReply'): return out
     text = str(out[-1].get('text') or '')
     options = []
     if '下一頁結果' in text: options.append(('下一頁結果','下一頁結果'))
@@ -254,24 +261,27 @@ def deadline_reply(j):
 
 def run_job(j):
     local.job = j
+    budget_token=mh_budget.bind(j.actor or j.uid,check_job)
     try:
         try:
             if j.private: loading(j.uid)
             check_job()
-            if j.kind=='track': core.process_track(j.uid,*j.data)
+            if j.kind=='track': service.track(j.uid,*j.data)
             else: core.process(j.uid,j.data)
             check_job()
             if j.gemini_failed: collect_text(j.uid,'部分 Gemini 功能暫時無法使用；結果可能不完整，可稍後再試。')
+            if mh_budget.denied(): collect_text(j.uid,'部分功能已達本次免費查詢預算，保留已取得的結果。')
+            service.decorate_cards(j.uid,j.messages)
             try: j.messages = validate_cards(j.messages)
             except JobExpired: pass
         except JobExpired:
             collect_text(j.uid,'查詢已達處理時間上限。部分結果可能不完整，請稍後重試或提供更明確的歌曲／專輯資訊。')
         except Exception:
-            app.logger.exception('Music Hunter 查詢失敗')
+            app.logger.warning('Music Hunter 查詢失敗（不記錄使用者內容）')
             collect_text(j.uid,'查詢時發生問題，請稍後再試。')
         with j.lock:
             if j.cancelled: return
-            j.pages = make_pages(j.messages.copy())
+            j.pages = service.decorate_pages(j.uid,make_pages(j.messages.copy()))
             j.done,j.finished = True,time.monotonic()
             immediate = not j.claimed
             if immediate:
@@ -288,6 +298,8 @@ def run_job(j):
             with j.lock: j.sending = False
     except JobCancelled: pass
     finally:
+        app.logger.info('V2.8 action=%s elapsed=%.2fs requests=%s',j.kind,time.monotonic()-j.started,mh_budget.snapshot())
+        mh_budget.unbind(budget_token)
         if hasattr(local,'job'): del local.job
         slots.release()
 
@@ -322,7 +334,7 @@ def get_result(uid,token,started,next_only=False):
             with j.lock: j.sending = False
     threading.Thread(target=deliver,daemon=True).start()
 
-def submit(uid,token,kind,data,private,started):
+def submit(uid,token,kind,data,private,started,actor=None):
     # 同一聊天室一次只處理一筆，避免連續對話狀態被平行工作覆蓋。
     with jobs_lock:
         now = time.monotonic()
@@ -333,12 +345,19 @@ def submit(uid,token,kind,data,private,started):
         if old:
             with old.lock: busy = not old.done or old.sending
             if busy:
-                quick_reply(token,'上一筆查詢尚未完成，請稍候。完成後可輸入「查看上次結果」。',started)
-                return
+                # 新明確的搜尋／模式可取消舊工作；非明確追問不擅自中斷。
+                explicit=kind=='message' and (service.router.literal(str(data)) or re.match(r'^(?:/[123](?:\s|$)|搜尋歌曲|搜尋專輯|歌詞尋歌)',str(data)))
+                if not explicit:
+                    quick_reply(token,'上一筆查詢尚未完成，請稍候。完成後可輸入「查看上次結果」。',started)
+                    return
+                with old.lock:
+                    old.cancelled,old.claimed=True,True
+                    if old.timer: old.timer.cancel()
         if not slots.acquire(blocking=False):
             quick_reply(token,'目前查詢較多，請稍後再試。',started)
             return
-        j = Job(uid,token,started,kind,data,private)
+        service.invalidate(uid)
+        j = Job(uid,token,started,kind,data,private,actor or uid)
         jobs[uid] = j
         j.timer = threading.Timer(max(0,REPLY_WAIT-(now-started)),deadline_reply,args=(j,))
         j.timer.daemon = True
@@ -353,7 +372,8 @@ def reset_chat(uid,token,started):
                 old.cancelled,old.claimed = True,True
                 if old.timer: old.timer.cancel()
         with core.state_lock: core.state.pop(uid,None)
-    quick_reply(token,'🎵 已清除目前歌曲、專輯、候選清單及上次結果。\n請直接輸入新的歌名、歌手、專輯或歌詞片段。',started)
+        service.expire(uid)
+    threading.Thread(target=send_reply,args=(token,service.initial_message('🎵 已清除歌曲、專輯、候選及上次結果。\n'+service.WELCOME),started),daemon=True).start()
 
 _original_update_state = core.update_state
 def safe_update_state(uid,reset=False,**fields):
@@ -690,66 +710,10 @@ def set_song(uid,item,album=None,clear_candidates=True):
         core.update_state(uid,album_group=None,bonus_text='',bonus_key='',tracklist=[],track_release_id='')
     return _original_set_song(uid,item,album,clear_candidates)
 
-def process(uid,raw):
-    raw = raw.strip()
-    s = core.get_state(uid)
-    # 翻譯、歌詞線索、候選歌曲等原有路由不得被專輯指令搶走。
-    if (core.request_translation(raw) and core.looks_like_pasted_lyrics(raw)) or (s.get('awaiting_translation') and core.looks_like_pasted_lyrics(raw)):
-        return _original_process(uid,raw)
-    num = core.ordinal(raw)
-    command = album_command(raw)
-    if num is not None:
-        if s.get('active_list')=='album':
-            items = s.get('candidates',[])
-            if not 1<=num<=len(items): return core.push_text(uid,'目前清單沒有這個編號。')
-            action = command[0] if command and command[0]!='album' else s.get('pending_album_action','album')
-            medium = (command[3] if command else '') or s.get('pending_album_medium','')
-            remember_album(uid,items[num-1])
-            return album_action(uid,action,medium,raw)
-        if command and command[0] in ('versions','bonus','detail','buy','tracks') and s.get('active_list') in ('song','lyric','tracklist'):
-            kind = s['active_list']
-            item = None
-            if kind=='song':
-                items = s.get('candidates',[])
-                if 1<=num<=len(items): item = items[num-1]
-            elif kind=='tracklist':
-                tracks = s.get('tracklist',[])
-                if 1<=num<=len(tracks): item = {**tracks[num-1],'albums':[{'title':s.get('album',''),'id':s.get('album_id','')}]}
-            else:
-                shown = s.get('lyric_shown',[])
-                if 1<=num<=len(shown):
-                    k = tuple(shown[num-1])
-                    found = next((x for x in s.get('lyric_candidates',[]) if core.lyric_key(x)==k),None)
-                    if found: item = core.resolve_song(found['song'],found['artist']) or found
-            if not item: return core.push_text(uid,'目前清單沒有這個編號。')
-            core.set_song(uid,item,clear_candidates=False)
-            return album_action(uid,command[0],command[3],raw)
-        return _original_process(uid,raw)
-    if core.is_more(raw) and s.get('active_list')=='album' and s.get('pending_album_action'):
-        return present_album_choices(uid,s.get('query',''),s.get('candidates',[]),s['pending_album_action'],s.get('pending_album_medium',''),s.get('offset',0)+10)
-    if core.is_features(raw):
-        m = re.search(r'\s*(?:的)?(?:BPM|tempo|調性|拍號|節奏|節拍|Key|time signature)\s*(?:是多少|是什麼|多少|嗎)?[？?。]*$',raw,re.I)
-        if m:
-            target = raw[:m.start()].strip().rstrip('的').strip()
-            if target and not re.fullmatch(r'(?:這|那|目前)(?:首歌|首|歌曲)?',target):
-                named = core.parse_explicit_song(target)
-                if named: return core.direct_song(uid,named[0],named[1],'features')
-                if s.get('song') and closeness(s['song'],target)==1: return show_features(uid,s['song'],s.get('artist',''))
-                return song_list(uid,target)
-    if command:
-        action,title,artist,medium = command
-        if title and not re.search(r'^(?:這首|那首|這張|那張|目前|剛剛)',title):
-            if not artist and s.get('song') and closeness(title,s['song'])==1 and s.get('album'):
-                return album_action(uid,action,medium,raw)
-            return explicit_album(uid,title,artist,action,medium,raw)
-        if not title and action!='album': return album_action(uid,action,medium,raw)
-    return _original_process(uid,raw)
-
-
 # 搜尋核心只負責產生結果，舊版 Push 與 Webhook 不會再被呼叫。
 core.push,core.push_text,core.flex = collect,collect_text,make_flex
 core.translate_lines = translate_lines
-core.process,core.song_list,core.show_bonus,core.show_features,core.set_song = process,song_list,show_bonus,show_features,set_song
+core.song_list,core.show_bonus,core.show_features,core.set_song = song_list,show_bonus,show_features,set_song
 core.update_state = safe_update_state
 music.gemini = core.music_gemini = bounded_gemini
 music.mb = core.mb = guarded(music.mb)
@@ -757,12 +721,14 @@ music.tavily_search = core.tavily_search = guarded(music.tavily_search)
 core.cover = guarded(core.cover)
 
 def chat_id(event):
-    source = getattr(event,'source',None)
-    group,room,user = (getattr(source,k,None) for k in ('group_id','room_id','user_id'))
-    return group or room or user,bool(user and not group and not room)
+    source=getattr(event,'source',None)
+    group,room,user=(getattr(source,k,None) for k in ('group_id','room_id','user_id'))
+    if not user: return None,False,None
+    context=group or room
+    return (context+'|'+user if context else user),not bool(context),user
 
 @app.route('/',methods=['GET'])
-def home(): return 'Music Hunter LINE Bot V2.7.8.2.1 is running!'
+def home(): return 'Music Hunter LINE Bot V2.8 is running!'
 
 @app.route('/no-cover.png',methods=['GET'])
 def no_cover(): return core.no_cover()
@@ -778,29 +744,48 @@ def on_message(event):
     started = time.monotonic()
     if not core.accept_event(event): return
     raw = (event.message.text or '').strip()
-    uid,private = chat_id(event)
+    uid,private,actor = chat_id(event)
     token = getattr(event,'reply_token',None)
     if not raw or not uid or not token: return
     cmd = core.norm(raw)
-    if cmd in ('/0','清空對話','重新開始','重置對話'): return reset_chat(uid,token,started)
+    if cmd in ('/0','清空對話','重新開始','重置對話','重新查詢'): return reset_chat(uid,token,started)
     if cmd in ('help','幫助','使用說明'): return quick_reply(token,HELP,started)
     if cmd in ('查看上次結果','上次結果','查看結果'): return get_result(uid,token,started)
     if cmd=='下一頁結果': return get_result(uid,token,started,True)
-    submit(uid,token,'message',raw,private,started)
+    submit(uid,token,'message',raw,private,started,actor)
 
 @handler.add(PostbackEvent)
 def on_postback(event):
     started = time.monotonic()
     if not core.accept_event(event): return
-    uid,private = chat_id(event)
+    uid,private,actor = chat_id(event)
     data = getattr(event.postback,'data','') or ''
     token = getattr(event,'reply_token',None)
     if not uid or not token: return
-    m = re.fullmatch(r'tracks\|([0-9a-fA-F-]{36})\|([A-Za-z0-9_-]*)',data)
-    if m: return submit(uid,token,'track',(m.group(1),core.decode_artist(m.group(2))),private,started)
-    mapping = {'nav|versions':'專輯版本','nav|bonus':'Bonus Tracks','nav|bonus_detail':'詳細版本','nav|buy':'哪裡買'}
-    if data in mapping: return submit(uid,token,'message',mapping[data],private,started)
-    quick_reply(token,'無法辨識此按鈕，請重新搜尋。',started)
+    result=service.resolve_postback(uid,data)
+    if result:
+        kind,value=result
+        return submit(uid,token,kind,value,private,started,actor)
+    quick_reply(token,'此按鈕已失效或不屬於目前查詢。請重新選擇。',started)
+
+# Single authoritative V2.8 router; old module remains only as reusable functionality.
+sys.modules.setdefault('line_bot',sys.modules[__name__])
+import mh_service as service
+core.process=service.process
+core.song_candidates=service.lyrics.song_candidates
+core.resolve_song=service.lyrics.resolve_song
+HELP=service.HELP
+try:
+    from linebot.v3.webhooks import FollowEvent
+except ImportError:
+    FollowEvent=None
+if FollowEvent:
+    @handler.add(FollowEvent)
+    def on_follow(event):
+        if not core.accept_event(event): return
+        uid,private,actor=chat_id(event)
+        if not uid or not event.reply_token: return
+        threading.Thread(target=send_reply,args=(event.reply_token,service.initial_message(),time.monotonic()),daemon=True).start()
 
 if __name__=='__main__':
     app.run(host='0.0.0.0',port=int(os.getenv('PORT',5000)))
