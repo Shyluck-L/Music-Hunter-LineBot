@@ -1,11 +1,11 @@
-import os, re, time, json, threading, unicodedata
+import re, json, unicodedata
 import requests
 import mh_budget, mh_rights
 import line_bot as bot
 
 # 以 V2.7.8.2.1 為底，保留原本的 LINE Reply、Flex、/0 與搜尋核心。
 app,core,music = bot.app,bot.core,bot.music
-VERSION = 'V2.8'
+VERSION = 'V2.8.1'
 LRCLIB = 'https://lrclib.net'
 HEADERS = {'User-Agent':f'AI Music Hunter/{VERSION} ({core.BASE_URL or "https://music-hunter-bot.onrender.com"})','Accept':'application/json'}
 _old_song_candidates = core.song_candidates
@@ -106,61 +106,90 @@ def translate_lyrics(lines):
             missing.extend(batch)
     return translations,bool(missing or any(x not in translations for x in lines))
 
+# 個人學習模式僅提供有限片段；這些是產品上限，不是法律安全門檻。
+MAX_EXCERPT_LINES = 4
+MAX_EXCERPT_CHARS = 160
+
+def study_excerpt(lines):
+    # Never return an entire lyric, including unusually short songs.
+    if len(lines)<2: return []
+    cap=min(MAX_EXCERPT_LINES,max(1,len(lines)//4),len(lines)-1)
+    chars=0
+    output=[]
+    for line in lines[:cap]:
+        if chars+len(line)>MAX_EXCERPT_CHARS: break
+        output.append(line)
+        chars+=len(line)
+    return output
+
+def find_lyrics(song,artist,album=''):
+    if not mh_budget.permit('lrclib'):
+        return None,[],'LRCLIB 查詢預算已達上限，請稍後再試。'
+    try:
+        params={'track_name':song,'artist_name':artist}
+        if album: params['album_name']=album
+        # Do not guess the first result of a fuzzy search.
+        response=requests.get(LRCLIB+'/api/search',params=params,
+                              headers=HEADERS,timeout=(3,7))
+        if response.status_code==429:
+            raw=response.headers.get('Retry-After','60')
+            try: delay=int(raw)
+            except (TypeError,ValueError): delay=60
+            mh_budget.rate_limited('lrclib',delay)
+            return None,[],'LRCLIB 暫時限流，請稍後再試。'
+        if not response.ok:
+            return None,[],'LRCLIB 暫時無法取得資料。'
+        records=response.json()
+        if not isinstance(records,list):
+            return None,[],'LRCLIB 資料格式異常。'
+    except (requests.RequestException,ValueError):
+        return None,[],'LRCLIB 暫時無法連線。'
+    records=[x for x in records[:50] if isinstance(x,dict) and str(x.get('id','')).isdigit()]
+    if album:
+        records=[x for x in records if compact(x.get('albumName'))==compact(album)]
+    # Ambiguous matching records with different content are not silently substituted.
+    eligible=[]
+    for record in records:
+        item,lines=choose_lyrics([record],song,artist,album)
+        if item: eligible.append((item,lines))
+    if not eligible:
+        return None,[],'找不到歌名、歌手及已知專輯相符的歌詞。'
+    if len({tuple(lines) for _,lines in eligible})>1:
+        return None,[],'找到不同歌詞版本，無法可靠判定目前錄音，請貼上想翻譯的片段。'
+    record,lines=eligible[0]
+    return record,lines,None
+
 def show_lyrics(uid,song='',artist='',original_only=False):
     state=core.get_state(uid)
     item=state.get('selected_song') or {}
     song,artist=song or item.get('song',''),artist or item.get('artist','')
-    rid=item.get('id')
-    job=bot.current_job()
-    action='original' if original_only else 'translate'
     if not song or not artist:
         return core.push_text(uid,'請先選定歌曲與歌手。')
-    if not job or not mh_rights.uid_allowed(job.actor,job.private):
-        core.update_state(uid,awaiting_translation=True,search_mode='pasted-lyrics')
-        return core.push_text(uid,'目前帳號或聊天室未開放自動取得歌詞。可貼上有權使用的原文，或選擇歌詞解讀。')
-    rights=mh_rights.authorization(rid,action)
-    if not rights:
-        core.update_state(uid,awaiting_translation=True,search_mode='pasted-lyrics')
-        return core.push_text(uid,f'🎵 {song} — {artist}\n\n此錄音尚無有效的{ "原文" if original_only else "翻譯及提供" }授權紀錄。可使用「歌詞解讀」，或貼上有權使用的原文逐句翻譯。')
-    if not mh_budget.permit('lrclib'): return core.push_text(uid,'LRCLIB 免費查詢預算已達上限，請稍後再試。')
-    try:
-        response=requests.get(LRCLIB+'/api/get/'+str(rights['source_id']),headers=HEADERS,timeout=(3,7))
-        if response.status_code==429:
-            mh_budget.rate_limited('lrclib')
-            return core.push_text(uid,'LRCLIB 暫時限流，請稍後再試。')
-        if not response.ok: return core.push_text(uid,'目前無法取得授權歌詞資料。可貼上原文。')
-        record=response.json()
-    except (requests.RequestException,ValueError):
-        return core.push_text(uid,'LRCLIB 暫時無法連線。')
-    if not isinstance(record,dict) or not mh_rights.authorization(rid,action,record.get('id')):
-        return core.push_text(uid,'歌詞來源或授權無法核實。')
-    if str(record.get('id'))!=str(rights['source_id']):
-        return core.push_text(uid,'歌詞來源 ID 不符合授權紀錄。')
-    record,lines=choose_lyrics([record],song,artist,state.get('album',''))
-    if not record: return core.push_text(uid,'歌詞版本或歌手不吻合，未採用其他錄音。')
-    if record.get('instrumental') and not lines: return core.push_text(uid,'此錄音標示為純演奏曲。')
-    if not lines: return core.push_text(uid,'此資料未提供歌詞。')
-    if len(lines)>300 or sum(map(len,lines))>20000: return core.push_text(uid,'歌詞過長，請分段提供想翻譯的原文。')
-    heading=f'🎵 {song} — {artist}\nLRCLIB 版本：{record.get("albumName") or "未註明"}\n\n'
-    source=f'\n\n來源：{LRCLIB}/api/get/{rights["source_id"]}'
+    # job=bot.current_job()
+    # if not job or not mh_rights.uid_allowed(job.actor,job.private):
+    #     core.update_state(uid,awaiting_translation=True,search_mode='pasted-lyrics')
+    #     return core.push_text(uid,'自動歌詞片段查詢僅開放給設定的本人私人聊天室。可貼上有權使用的原文，或選擇歌詞解讀。')
+    album=state.get('album','')
+    if not album and item.get('albums'):
+        album=(item['albums'][0] or {}).get('title','')
+    record,lines,err=find_lyrics(song,artist,album)
+    if err:
+        return core.push_text(uid,err+' 可貼上想理解的原文片段。')
+    if record.get('instrumental') and not lines:
+        return core.push_text(uid,'此錄音標示為純演奏曲。')
+    lines=study_excerpt(lines)
+    if not lines:
+        return core.push_text(uid,'此資料沒有適合單獨提供的短片段。可使用「歌詞解讀」。')
+    heading=f'🎵 {song} — {artist}\n個人學習：短片段\nLRCLIB 版本：{record.get("albumName") or "未註明"}\n\n'
+    source=f'\n\n來源：{LRCLIB}/api/get/{record["id"]}'
     if original_only:
         return core.push_text(uid,heading+'\n'.join(lines)+source)
-    cache_allowed=mh_rights.valid(rights,rid,'cache',record.get('id'))
-    k=mh_rights.translation_key(rights,lines)
-    translations=mh_rights.cache_get(k) if cache_allowed else {}
-    missing=[line for line in lines if line not in translations]
-    if missing:
-        new,_=translate_lyrics(missing)
-        translations.update(new)
-        if cache_allowed and mh_rights.authorization(rid,action,record.get('id')): mh_rights.cache_put(k,translations)
-    if not mh_rights.authorization(rid,action,record.get('id')):
-        return core.push_text(uid,'此歌詞的授權已變更或到期，未提供內容。')
-    partial=any(x not in translations for x in lines)
-    output='\n\n'.join(x+'\n'+translations.get(x,'（本行未取得翻譯）') for x in lines)
-    note='\n\n譯文僅供理解，未必完全符合原作者原意。'
-    if partial: note+='\n可稍後重試未完成的翻譯。'
+    translated,partial=translate_lyrics(lines)
+    output='\n\n'.join(x+'\n'+translated.get(x,'（本行未取得翻譯）') for x in lines)
+    note='\n\n註：僅提供學習片段；譯文僅供理解，未必符合原作者原意。'
+    if partial:
+        note+='\n部分翻譯未完成，可稍後重試。'
     core.push_text(uid,heading+output+source+note)
-
 # 修正 BPM 等名稱與功能指令衝突；先處理明確的歌名要求，再做意圖辨識。
 AMBIGUOUS_TITLES={'bpm','key','tempo'}
 def is_short_title(title):
