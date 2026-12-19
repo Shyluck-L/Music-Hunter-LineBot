@@ -8,14 +8,14 @@ import mh_budget as budget
 import line_bot as bot
 
 core,music=bot.core,bot.music
-HELP=('🎵 Music Hunter V2.8.5\n\n'
+HELP=('🎵 Music Hunter V2.8.6\n\n'
       '搜尋歌曲／搜尋專輯／歌詞尋歌：可直接輸入自然語言，也可用 /1、/2、/3。\n'
       '歌曲：歌詞、歌詞解讀、歌曲背景、BPM／Key、拍號、歌曲版本、所屬專輯。\n'
       '專輯：曲目列表、專輯版本、Bonus Tracks、專輯背景、購買連結。\n'
       '可直接問「歌名 by 歌手的歌詞」「Perfect 的 BPM」「Positions Bonus Tracks」。\n'
       '候選可回覆「第三首的歌詞」「第二個版本」。/0 重開，返回可回到相關對象。\n'
       '查詢較久：查看上次結果；長結果：下一頁結果。歌詞依授權與帳號設定提供。')
-WELCOME='🎵 Music Hunter V2.8.5\n今天想查詢什麼？可點下方選項，或直接輸入歌名、專輯或歌詞片段。'
+WELCOME='🎵 Music Hunter V2.8.6\n今天想查詢什麼？可點下方選項，或直接輸入歌名、專輯或歌詞片段。'
 VIEWS, VIEW_LOCK={},threading.RLock()
 
 def invalidate(uid):
@@ -126,11 +126,11 @@ def snapshot(s):
             'tracklist':s.get('tracklist',[]),'active_list':s.get('active_list','')}
 
 def album_ref(g):
-    return {'id':g['id'],'title':g.get('title',''),'artist':core.credit(g),
+    return {'id':g['id'],'title':g.get('title',''),'artist':g.get('_mh_track_artist') or core.credit(g),
             'date':g.get('first-release-date',''),'group':g}
 
 def song_ref(item):
-    return {'id':item.get('id',''),'song':item.get('song',''),'artist':item.get('artist',''),
+    return {'id':item.get('id',''),'other_albums':item.get('other_albums',[]),'alternate':item.get('alternate',False),'artist_ids':item.get('artist_ids',[]),'lyric_album_hint':item.get('lyric_album_hint',''),'lyric_title_hint':item.get('lyric_title_hint',''),'_mh_confirm':item.get('_mh_confirm',False),'_mh_query':item.get('_mh_query',''),'song':item.get('song',''),'artist':item.get('artist',''),
             'date':item.get('date',''),'albums':item.get('albums',[]),'score':item.get('score',0),
             'length':item.get('length'),'song_aliases':music.unique_names([item.get('song','')]+list(item.get('song_aliases') or [])),
             'artist_aliases':music.unique_names([item.get('artist','')]+list(item.get('artist_aliases') or []))}
@@ -169,9 +169,11 @@ def activate_album(uid,g,related=False,history=None):
 def song_info(uid):
     s=state(uid); x=s.get('selected_song') or {}
     if not x: return tell(uid,'請先選定歌曲。')
-    lines=[f'🎵 {x["song"]} — {x["artist"]}',f'歌曲首次發行：{x.get("date") or "未確認"}']
+    lines=[f'🎵 {x["song"]} — {x["artist"]}',f'{"此錄音首次發行" if x.get("alternate") else "歌曲首次發行"}：{x.get("date") or "未確認"}']
     albums=x.get('albums',[])
     lines.append('收錄專輯／EP：'+'、'.join(a.get('title','') for a in albums[:5]) if albums else '收錄正式專輯／EP：未確認')
+    if x.get('other_albums') and not albums: lines.append('其他收錄版本：'+'、'.join(a['title'] for a in x['other_albums'][:3]))
+    if x.get('lyric_album_hint') and not albums: lines.append('歌詞來源標示專輯（待核實）：'+x['lyric_album_hint'])
     lines.append(f'https://musicbrainz.org/recording/{x["id"]}')
     tell(uid,'\n'.join(lines))
 
@@ -180,7 +182,9 @@ def album_info(uid):
     if not a: return tell(uid,'請先選定專輯。')
     g=a.get('group',{})
     actions=[core.post('查看版本','nav|versions'),core.post('Bonus Tracks','nav|bonus'),core.uri('MusicBrainz 資料',f'https://musicbrainz.org/release-group/{a["id"]}')]
-    core.push(uid,[core.album_card(a['title'],a['artist'],a['id'],a['date'],[('專輯類型',g.get('primary-type') or '未註明')],actions)])
+    rows=[('專輯類型',g.get('primary-type') or '未註明')]
+    if g.get('_mh_track_artist'): rows.append(('歌手資料','暫以歌曲歌手顯示；專輯歌手尚未核實'))
+    core.push(uid,[core.album_card(a['title'],a['artist'],a['id'],a['date'],rows,actions)])
 
 def list_set(uid,kind,items,title='',pending='info',detail='',related=False,medium='',append=False):
     s=state(uid)
@@ -204,8 +208,9 @@ def show_list(uid):
         elif kind=='album':
             lines.append(f'{i}. {x["title"]} — {core.credit(x)}（{x.get("first-release-date") or "日期未知"}）')
         else:
-            a=(x.get('albums') or [{}])[0]
-            lines.append(f'{i}. {x["song"]} — {x["artist"]}\n   專輯／EP：{a.get("title") or "未確認"}｜{x.get("date") or "未知"}')
+            a=(x.get('albums') or x.get('other_albums') or [{}])[0]
+            tags=('（現場／其他錄音）' if x.get('alternate') else '')+('（待選擇確認）' if x.get('_mh_confirm') else '')
+            lines.append(f'{i}. {x["song"]} — {x["artist"]}{tags}\n   專輯／EP：{a.get("title") or "未確認"}｜{x.get("date") or "未知"}')
     update(uid,shown=offset+len(page))
     lines.append('回覆編號或「第一首的歌詞／BPM」。' if kind=='song' else '回覆「第一張／第一個版本」等編號。')
     if len(items)>offset+len(page) or kind=='song': lines.append('需要更多候選可輸入「查看更多」。')
@@ -242,10 +247,10 @@ def search_song(uid,title,artist='',action='song_info',detail='',raw=''):
                     tell(uid,'找到其他語言名稱可能相符的歌曲，請先選擇確認。')
                     return list_set(uid,'song',[song_ref(x) for x in hits],title,action,detail)
         return tell(uid,('音樂資料庫暫時未能完整查詢。' if errors or not success else '目前未找到相符的歌曲。')+'可補充歌手、輸入「搜尋專輯」，或重新查詢。')
-    if len(items)==1:
+    if len(items)==1 and not items[0].get('_mh_confirm'):
         if activate_song(uid,items[0]): return song_action(uid,action,detail,raw)
     else:
-        items.sort(key=lambda x:(bool(x.get('date')),x.get('date') or '',x.get('score',0)),reverse=True)
+        items.sort(key=lambda x:music.candidate_order(x,title,artist),reverse=True)
         list_set(uid,'song',items,title,action,detail)
         if errors: tell(uid,'部分資料來源暫時未回應；候選可能不完整。')
 
@@ -263,6 +268,71 @@ def search_album(uid,title,artist='',action='album_info',detail='',raw='',relate
         return album_action(uid,action,detail,raw)
     list_set(uid,'album',items,title,action,detail,related,medium=raw)
 
+def remember_lyric_album(uid,item,record):
+    # Store only metadata from a successful matched lyrics lookup, never lyrics.
+    current=state(uid).get('selected_song') or {}
+    if not item.get('id') or current.get('id')!=item['id']: return
+    album=str(record.get('albumName') or '').strip()
+    track=str(record.get('trackName') or '').strip()
+    if not album or len(album)>250: return
+    update(uid,selected_song={**current,'lyric_album_hint':album,'lyric_title_hint':track[:250]})
+
+def group_from_ref(a,x):
+    g=dict(a.get('group') or {})
+    if not a.get('id') or not a.get('title'): return None
+    g.update(id=a['id'],title=a['title'])
+    if not g.get('primary-type'): g['primary-type']=a.get('type') or ''
+    if not g.get('first-release-date'): g['first-release-date']=a.get('date') or ''
+    # An original-album ID is verified even if detailed album credits are temporarily missing.
+    if not g.get('artist-credit'): g['_mh_track_artist']=x.get('artist','')
+    return g
+
+def verify_lyric_album(item):
+    name=item.get('lyric_album_hint','')
+    if not name: return [],[],False
+    artist=item['artist']; lim={'left':6}
+    titles=music.unique_names([item['song']]+list(item.get('song_aliases') or [])+[item.get('lyric_title_hint','')])
+    artists=music.unique_names([artist]+list(item.get('artist_aliases') or []))
+    aid=item.get('artist_ids') or []
+    clause=music.artist_clause(artist)
+    if aid: clause=' AND ('+' OR '.join(['arid:'+music.esc(i) for i in aid]+[f'artist:"{music.esc(a)}"' for a in artists[:3]])+')'
+    query=f'release:"{music.esc(name)}"'+clause
+    data,err=music.mb('release',{'query':query,'limit':25},lim)
+    if err: return [],[],True
+    exact,alternate,seen={},{},set(); incomplete=False
+    def artist_ok(rec):
+        ids=music.recording_artist_ids(rec)
+        if aid and ids: return set(aid)==set(ids)
+        return any(music.same_artist(rec,a) for a in artists)
+    rows=(data or {}).get('releases',[])
+    for row in rows:
+        if not row.get('id') or not any(music.latin_name(t)==music.latin_name(name) for t in [row.get('title',''),(row.get('release-group') or {}).get('title','')]): continue
+        if row.get('status') and row['status']!='Official': continue
+        if row['id'] in seen: continue
+        seen.add(row['id'])
+        if lim['left']<=0: incomplete=True; break
+        detail,error=music.mb('release/'+row['id'],{'inc':'recordings+artist-credits+release-groups'},lim)
+        if error or not detail or detail.get('id')!=row['id']: incomplete=True; continue
+        group=detail.get('release-group') or {}
+        if not group.get('id') or not group.get('title') or not music.original_album(group): continue
+        if detail.get('status') and detail['status']!='Official': continue
+        found_same=False; found_other=False
+        for disc in detail.get('media') or []:
+            for track in disc.get('tracks') or []:
+                rec=track.get('recording') or {}
+                if not rec.get('id'): continue
+                if rec['id']==item.get('id'): found_same=True; continue
+                if not rec.get('artist-credit') and track.get('artist-credit'): rec={**rec,'artist-credit':track['artist-credit']}
+                if not artist_ok(rec) or music.song_version_marker(rec.get('title','')) or music.song_version_marker(rec.get('disambiguation','')): continue
+                if music.recording_title_matches(rec,titles) or any(music.latin_name(track.get('title'))==music.latin_name(t) for t in titles): found_other=True
+        if found_same or found_other:
+            g={**group,'artist-credit':group.get('artist-credit') or detail.get('artist-credit',[])}
+            if found_same:
+                exact[g['id']]=g; alternate.pop(g['id'],None)
+            elif g['id'] not in exact: alternate[g['id']]=g
+        if len(exact)>=3: break
+    return list(exact.values()),list(alternate.values()),incomplete
+
 def related_album(uid):
     s=state(uid); x=s.get('selected_song') or {}
     albums=[a for a in x.get('albums',[]) if a.get('id')]
@@ -270,17 +340,43 @@ def related_album(uid):
     if parent and parent.get('id') and parent.get('group'):
         activate_album(uid,parent['group'],True); return album_info(uid)
     groups=[]
+    # A verified release-group ID from the recording is sufficient for the card.
+    # Loading version/track details remains on demand.
     for a in albums[:8]:
-        data,err=music.mb('release-group/'+a['id'],{'inc':'artist-credits'},{'left':2})
-        if data and data.get('id')==a['id'] and not err: groups.append(data)
+        g=group_from_ref(a,x)
+        if g and g.get('primary-type') and g.get('artist-credit') and a.get('group'):
+            groups.append(g); continue
+        data,err=music.mb('release-group/'+a['id'],{'inc':'artist-credits'},{'left':1})
+        if data and data.get('id')==a['id'] and not err:
+            combined={**(g or {}),**data}
+            if data.get('artist-credit'): combined.pop('_mh_track_artist',None)
+            groups.append(combined)
+        elif g: groups.append(g)
+    if not groups and x.get('lyric_album_hint'):
+        exact,alternates,incomplete=verify_lyric_album(x)
+        print(f'[LyricsAlbum] recording={x.get("id")} exact={len(exact)} other={len(alternates)} incomplete={incomplete}',flush=True)
+        if exact:
+            refs=[{'id':g['id'],'title':g['title'],'date':g.get('first-release-date',''),'type':g.get('primary-type'),'group':g} for g in exact]
+            x={**x,'albums':refs}; update(uid,selected_song=x)
+            groups=exact
+        elif alternates:
+            tell(uid,'已核實歌詞來源所標示專輯中有同名歌曲，但錄音 ID 不同。以下為其他錄音的收錄專輯，並非目前錄音的正式專輯。')
+            if len(alternates)==1:
+                activate_album(uid,alternates[0],True); return album_info(uid)
+            update(uid,related_parent=snapshot(state(uid)))
+            list_set(uid,'album',alternates,'其他錄音收錄專輯','album_info',related=True)
+            update(uid,entity_type=''); return
     if not groups:
-        names=music.unique_names([a.get('title','') for a in albums])
-        return tell(uid,('已取得收錄專輯名稱：'+'、'.join(names)+'\n詳細專輯資料暫時無法取得，可稍後重試「所屬專輯」。') if names else '目前未能確認這首歌曲所屬正式專輯／EP。')
+        names=music.unique_names([a.get('title','') for a in x.get('other_albums',[])])
+        msg='目前未能確認這首錄音所屬正式原版專輯／EP。'
+        if names: msg+='\n其他收錄版本：'+'、'.join(names)
+        if x.get('lyric_album_hint'): msg+='\n歌詞資料標示專輯：'+x['lyric_album_hint']+'（尚未核實，不視為正式收錄資料）'
+        return tell(uid,msg)
     if len(groups)==1:
         activate_album(uid,groups[0],True); return album_info(uid)
-    update(uid,related_parent=snapshot(s))
+    update(uid,related_parent=snapshot(state(uid)))
     list_set(uid,'album',groups,'所屬專輯','album_info',related=True)
-    update(uid,entity_type='')  # cannot reuse prior song until an album is chosen
+    update(uid,entity_type='')
 
 def show_features(uid,detail):
     s=state(uid); x=s.get('selected_song') or {}
@@ -317,7 +413,7 @@ def song_versions(uid):
     for rec in (data or {}).get('recordings',[]):
         if not rec.get('id') or not (music.same_artist(rec,x['artist']) or lyrics.same_artist(core.credit(rec),x['artist'])): continue
         if music.core_track(rec.get('title',''))!=music.core_track(x['song']): continue
-        records.append({'id':rec['id'],'song':rec['title'],'artist':core.credit(rec),'albums':music.rec_albums(rec),'date':rec.get('first-release-date','')})
+        records.append(music.candidate_from_record(rec))
     if not records: return tell(uid,'目前沒有可核實的其他錄音版本。')
     update(uid,entity_type='')
     list_set(uid,'song',records,x['song']+' 錄音版本','song_info')
@@ -554,7 +650,7 @@ def process(uid,raw):
         pending_action=s.get('last_action','song_info'); pending_detail=s.get('last_detail','')
         clear(uid)
         update(uid,query_artist=original_artist)
-        return list_set(uid,'song',list(unique.values()),title,pending_action,pending_detail)
+        return list_set(uid,'song',music.merge_song_candidates(list(unique.values()),title,original_artist),title,pending_action,pending_detail)
     if raw=='切換搜尋專輯':
         t=s.get('query') or s.get('last_query')
         if t: return search_album(uid,t,s.get('query_artist') or s.get('last_artist',''))

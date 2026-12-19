@@ -156,11 +156,15 @@ def find_lyrics(song,artist,album='',recording_id='',song_aliases=None,artist_al
             if not isinstance(records,list): return None,[],'LRCLIB 資料格式異常。'
         except (requests.RequestException,ValueError):
             return None,[],'LRCLIB 暫時無法連線。'
+        eligible=[]
         for record in records[:50]:
             if not isinstance(record,dict) or not str(record.get('id','')).isdigit(): continue
             received.append(record)
             item,lines=matches(record)
-            if item and (lines or item.get('instrumental')): return item,lines,None
+            if item and (lines or item.get('instrumental')): eligible.append((item,lines))
+        if eligible:
+            selected=next((v for v in eligible if album and compact(v[0].get('albumName'))==compact(album)),eligible[0])
+            return selected[0],selected[1],None
         return None,[],None
     result=request({'track_name':song,'artist_name':artist})
     if result[0] or result[2]: return result
@@ -200,12 +204,13 @@ def show_lyrics(uid,song='',artist='',original_only=False):
     record,lines,err=find_lyrics(song,artist,album,item.get('id',''),item.get('song_aliases',[]),item.get('artist_aliases',[]))
     if err:
         return core.push_text(uid,err+' 可貼上想理解的原文片段。')
+    bot.service.remember_lyric_album(uid,item,record)
     if record.get('instrumental') and not lines:
         return core.push_text(uid,'此錄音標示為純演奏曲。')
    #lines=study_excerpt(lines)
     if not lines:
         return core.push_text(uid,'此資料沒有適合提供之歌詞。可使用「歌詞解讀」。')
-    heading=f'🎵 {song} — {artist}\n專輯版本：{record.get("albumName") or "未註明"}\n\n'
+    heading=f'🎵 {song} — {artist}\n版本：{record.get("albumName") or "未註明"}\n\n'
     #source=f'\n\n來源：{LRCLIB}/api/get/{record["id"]}'
     if original_only:
         return core.push_text(uid,heading+'\n'.join(lines))

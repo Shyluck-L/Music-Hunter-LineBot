@@ -19,7 +19,7 @@ if not GEMINI_KEY or not TAVILY_KEY:
 
 client = genai.Client(api_key=GEMINI_KEY)
 session = requests.Session()
-session.headers.update({'User-Agent': 'AIMusicHunterStudentProject/2.7.4.1 (educational)', 'Accept': 'application/json'})
+session.headers.update({'User-Agent': 'AIMusicHunterStudentProject/2.8.6 (educational)', 'Accept': 'application/json'})
 MB = 'https://musicbrainz.org/ws/2'
 FLAG_DIR = Path('flagged/V2_7_4_1')
 cache, cache_lock, mb_lock = {}, threading.Lock(), threading.Lock()
@@ -173,7 +173,7 @@ def credited_names(entity):
 
 def artist_clause(artist):
     if not artist: return ''
-    terms=[f'artist:"{esc(n)}"' for n in artist_variants(artist)[:3]]
+    terms=[f'(artist:"{esc(n)}" OR artistname:"{esc(n)}")' for n in artist_variants(artist)[:3]]
     ident=getcache(('v285-artist',latin_name(artist))) or {}
     if ident.get('id'): terms.insert(0,f'arid:{ident["id"]}')
     return ' AND ('+' OR '.join(terms)+')'
@@ -189,10 +189,11 @@ def split_known_artist(text):
 def same_artist(entity,artist):
     if not artist: return True
     targets={latin_name(n) for n in artist_variants(artist)}
-    if any(latin_name(n) in targets for n in artist_names(entity)): return True
     ident=getcache(('v285-artist',latin_name(artist))) or {}
     aid=ident.get('id')
-    return bool(aid and any((c.get('artist') or {}).get('id')==aid for c in entity.get('artist-credit',[]) if isinstance(c,dict)))
+    ids=recording_artist_ids(entity)
+    if aid and ids: return aid in ids
+    return any(latin_name(n) in targets for n in artist_names(entity))
 
 def groups_for(album, artist, budget):
     queries = ([f'releasegroup:"{esc(album)}" AND artist:"{esc(artist)}"'] if artist else []) + [f'releasegroup:"{esc(album)}"']
@@ -632,7 +633,7 @@ def expand_recording_names(record,budget,target='',max_releases=2):
     names=unique_names(recording_names(record)+recording_names(detail))
     refs={}
     for release in list(record.get('releases') or [])+list(detail.get('releases') or []):
-        if release.get('id'): refs[release['id']]=release
+        if release.get('id'): refs[release['id']]={**refs.get(release['id'],{}),**release,'release-group':{**(refs.get(release['id'],{}).get('release-group') or {}),**(release.get('release-group') or {})}}
     # Prefer distinct release titles and different scripts to recover localized track titles.
     def rank(release):
         name=release.get('title','')
@@ -653,6 +654,7 @@ def expand_recording_names(record,budget,target='',max_releases=2):
                 for track in medium.get('tracks') or []:
                     if (track.get('recording') or {}).get('id')==rid and not song_version_marker(track.get('title','')):
                         names.append(track.get('title',''))
+    if refs: result['releases']=list(refs.values())
     result['_mh_names']=unique_names(names)
     if complete and len(result['_mh_names'])>1:
         putcache(key,{'_mh_names':result['_mh_names'],'artist-credit':result.get('artist-credit')})
@@ -672,9 +674,54 @@ def expand_group_names(group,budget):
     if err or not data or data.get('id')!=group['id']: return group
     return {**group,**data}
 
+def recording_artist_ids(r):
+    return sorted({str((c.get('artist') or {}).get('id')) for c in r.get('artist-credit',[]) if isinstance(c,dict) and (c.get('artist') or {}).get('id')})
+
+def original_album(g):
+    return g.get('primary-type') in ('Album','EP') and not set(g.get('secondary-types') or []).intersection({'Live','Compilation','Soundtrack','Remix','DJ-mix','Mixtape/Street'})
+
 def candidate_from_record(r):
-    return {'id':r['id'],'song':r['title'],'artist':credit(r),'albums':rec_albums(r),'date':r.get('first-release-date') or '',
-            'score':int(r.get('score') or 0),'length':r.get('length'),'song_aliases':recording_names(r),'artist_aliases':credited_names(r)}
+    albums=rec_albums(r)
+    other=rec_album_refs(r,False)
+    alternate=song_version_marker(r.get('title','')) or bool(re.search(r'\b(?:live|remix|acoustic|demo|instrumental|karaoke)\b',r.get('disambiguation') or '',re.I)) or (not albums and bool(other) and all('Live' in a.get('secondary_types',[]) or 'Remix' in a.get('secondary_types',[]) for a in other))
+    return {'id':r['id'],'song':r['title'],'artist':credit(r),'albums':albums,'other_albums':other,'date':r.get('first-release-date') or '',
+            'score':int(r.get('score') or 0),'length':r.get('length'),'song_aliases':recording_names(r),'artist_aliases':credited_names(r),
+            'artist_ids':recording_artist_ids(r),'alternate':bool(alternate)}
+
+def title_rank(item,query):
+    target=latin_name(query)
+    title=item.get('song','')
+    if latin_name(title)==target: return 3
+    if target in [latin_name(t) for t in song_title_forms(title)]: return 2
+    if target in [latin_name(t) for t in item.get('song_aliases',[])]: return 1
+    return 0
+
+def same_candidate_artist(a,b):
+    left,right=set(a.get('artist_ids') or []),set(b.get('artist_ids') or [])
+    if left and right: return left==right
+    return bool({latin_name(n) for n in [a.get('artist','')]+list(a.get('artist_aliases') or []) if n}&{latin_name(n) for n in [b.get('artist','')]+list(b.get('artist_aliases') or []) if n})
+
+def studio_rank(x):
+    return (not x.get('alternate',False),bool(x.get('albums')))
+
+def candidate_order(x,query,artist=''):
+    rank=title_rank(x,query) or (3 if x.get('_mh_query')==query else 0)
+    if artist: return (*studio_rank(x),rank,x.get('score',0),bool(x.get('date')),x.get('date') or '')
+    return (rank,*studio_rank(x),bool(x.get('date')),x.get('date') or '',x.get('score',0))
+
+def merge_song_candidates(items,query,artist=''):
+    grouped=[]
+    for x in items:
+        names={latin_name(t) for t in [x['song']]+list(x.get('song_aliases') or []) if t}
+        same=next((i for i,old in enumerate(grouped) if same_candidate_artist(x,old) and (x['id']==old['id'] or bool(names&{latin_name(t) for t in [old['song']]+list(old.get('song_aliases') or []) if t}))),None)
+        if same is None: grouped.append(x); continue
+        old=grouped[same]
+        # Only merge aliases on the same recording; different recordings keep their own evidence.
+        best=max((old,x),key=lambda c:(*studio_rank(c),title_rank(c,query),bool(c.get('date')),c.get('score',0)))
+        if old['id']==x['id']:
+            best={**best,'song_aliases':unique_names(old.get('song_aliases',[])+x.get('song_aliases',[])),'artist_aliases':unique_names(old.get('artist_aliases',[])+x.get('artist_aliases',[]))}
+        grouped[same]=best
+    return sorted(grouped,key=lambda x:candidate_order(x,query,artist),reverse=True)
 
 def recording_title_matches(record,titles):
     def match(a,b):
@@ -685,7 +732,7 @@ def recording_title_matches(record,titles):
         return bool(set(x)&set(y))
     title=record.get('title','')
     if any(match(t,title) for t in titles): return True
-    if song_version_marker(title): return False
+    if song_version_marker(title) or re.search(r'\s[/＋+]\s',title): return False
     # Do not compare decomposed aliases when both titles are different full bilingual pairs.
     names=alias_names(record)+list(record.get('_mh_names') or [])
     names+=linked_track_names(record)
@@ -798,103 +845,117 @@ def cross_language_song_candidates(title,artist,budget):
 
 def recordings_for_detailed(song,artist,budget,pages=2):
     pages=max(1,min(6,int(pages)))
-    key=('v285-rec',norm(song),norm(artist),pages)
+    key=('v286-rec',norm(song),norm(artist),pages)
     hit=getcache(key)
     if hit is not None: return hit,[],True
     titles=aliases(song,SONGS)
     search_titles=unique_names(titles+[x for t in titles for x in song_title_forms(t)[1:]])
     hints=[artist] if artist else ([] if mh_budget.scope.get() else hint_artists(song))
     queries=[]
+    # Artist-qualified searches include canonical names and the cached MusicBrainz artist ID.
     for title in search_titles:
         clause=f'(recording:"{esc(title)}" OR alias:"{esc(title)}")'
         for name in hints[:3]: queries.append((clause+artist_clause(name),0))
         for page in range(pages): queries.append((clause,page*100))
     found,errors,success,pending={},[],False,{}
-    exhausted=set()
+    exhausted,checked=set(),set()
     def scan(data):
         for rec in (data or {}).get('recordings',[]):
-            if not rec.get('id') or not rec.get('title'): continue
-            if not same_artist(rec,artist): continue
+            if not rec.get('id') or not rec.get('title') or not same_artist(rec,artist): continue
             if recording_title_matches(rec,titles): found[rec['id']]=rec
             elif not song_version_marker(rec['title']): pending[rec['id']]=rec
+    def studio_found():
+        return any(not candidate_from_record(r)['alternate'] and rec_albums(r) for r in found.values())
+    def verify_pending():
+        ranked=sorted((r for rid,r in pending.items() if rid not in found and rid not in checked),key=lambda r:(bool(rec_albums(r)),int(r.get('score') or 0)),reverse=True)
+        for rec in ranked[:max(0,2-len(checked))]:
+            if budget['left']<=0 or (artist and studio_found()): break
+            if not artist and int(rec.get('score') or 0)<95: continue
+            checked.add(rec['id'])
+            expanded=expand_recording_names(rec,budget,song,max_releases=2)
+            if recording_title_matches(expanded,titles) and same_artist(expanded,artist): found[rec['id']]=expanded
     for query,offset in dict.fromkeys(queries):
         if query in exhausted: continue
-        if budget['left']<=0:
-            errors.append('本次 MusicBrainz 請求額度已用完'); break
+        if budget['left']<=0: break
         data,err=mb('recording',{'query':query,'limit':100,'offset':offset},budget)
         if err:
             errors.append(err)
-            if '429' in str(err) or '額度' in str(err) or '預算' in str(err): break
+            if any(v in str(err) for v in ('429','額度','預算')): break
             continue
         success=True; scan(data)
-        if artist and found: break
-        # Verify candidates from the targeted query before spending requests on wider pages.
-        if artist and pending and budget['left']>=2: break
+        if artist and (studio_found() or any(not candidate_from_record(r)['alternate'] and candidate_from_record(r)['other_albums'] for r in found.values())): break
+        if artist and found and not pending and budget['left']<=4: break
+        if artist and pending and budget['left']>=2:
+            verify_pending()
+            if studio_found(): break
         if len((data or {}).get('recordings',[]))<100: exhausted.add(query)
-    if not found and artist and success and not errors and not pending and budget['left']>=2 and not (getcache(('v285-artist',latin_name(artist))) or {}).get('id'):
-        ident=artist_identity(artist,budget)
+    if artist and not studio_found() and success and not errors and budget['left']>=2:
+        # Use the ID from a matching artist credit when unique; otherwise resolve artist aliases.
+        ids={i for r in list(found.values())+list(pending.values()) for i in recording_artist_ids(r)}
+        cached=getcache(('v285-artist',latin_name(artist))) or {}
+        if len(ids)==1:
+            ident={'id':next(iter(ids)),'names':unique_names([artist]+[n for r in list(found.values())+list(pending.values()) for n in credited_names(r)])}
+            putcache(('v285-artist',latin_name(artist)),ident)
+        else: ident=cached or artist_identity(artist,budget)
         if ident.get('id') and budget['left']>0:
             clause=' OR '.join(f'recording:"{esc(t)}" OR alias:"{esc(t)}"' for t in search_titles[:4])
             data,err=mb('recording',{'query':'('+clause+')'+artist_clause(artist),'limit':100},budget)
             if err: errors.append(err)
             else: scan(data)
-    if not found and success and not errors:
-        # At most two candidates; only accept names linked to the same recording ID.
-        ranked=sorted(pending.values(),key=lambda r:(int(r.get('score') or 0),bool(r.get('releases'))),reverse=True)
-        for rec in ranked[:2]:
-            if budget['left']<=0: break
-            if not artist and int(rec.get('score') or 0)<95: continue
-            expanded=expand_recording_names(rec,budget,song,max_releases=2)
-            if recording_title_matches(expanded,titles) and same_artist(expanded,artist):
-                found[rec['id']]=expanded
-                if artist: break
-    # If an early targeted query returned unrelated candidates, retain the broad search fallback.
-    if not found and artist and success and not errors and budget['left']>=2 and pending:
-        data,err=mb('recording',{'query':f'recording:"{esc(song)}"','limit':100},budget)
-        if err: errors.append(err)
-        else: scan(data)
+    if success and not errors and (not studio_found() or not artist): verify_pending()
     result=list(found.values())
-    if result and not errors: putcache(key,result)
+    if result and not errors and (not artist or studio_found()): putcache(key,result)
     return result,errors,success
 
 def recordings_for(song,artist,budget,limit=3):
     result,_,_ = recordings_for_detailed(song,artist,budget,pages=2 if limit>1 else 1)
     return result
 
-def rec_albums(rec):
-    found = {}
-    for r in rec.get('releases',[]):
-        g = r.get('release-group') or {}
-        if g.get('id') and g.get('primary-type') in ('Album','EP') and not set(g.get('secondary-types',[])).intersection({'Live','Compilation','Soundtrack'}):
-            dt = g.get('first-release-date') or ''
-            candidate = {'id':g['id'],'title':g.get('title') or r.get('title'),'date':dt,'type':g.get('primary-type')}
-            if g['id'] not in found or (dt and (not found[g['id']]['date'] or dt<found[g['id']]['date'])):
-                found[g['id']] = candidate
+def rec_album_refs(rec,studio=True):
+    found={}
+    for r in rec.get('releases') or []:
+        if str(r.get('status') or '').casefold() in ('bootleg','promotion','withdrawn','cancelled'): continue
+        g=r.get('release-group') or {}
+        if not g.get('id') or not g.get('title') or original_album(g)!=studio: continue
+        if not studio and not g.get('primary-type'): continue
+        dt=g.get('first-release-date') or r.get('date') or ''
+        item={'id':g['id'],'title':g['title'],'date':dt,'type':g.get('primary-type'),'secondary_types':g.get('secondary-types') or [],'group':{**g,'artist-credit':g.get('artist-credit') or r.get('artist-credit',[])}}
+        if g['id'] not in found or (dt and (not found[g['id']]['date'] or dt<found[g['id']]['date'])): found[g['id']]=item
     return sorted(found.values(),key=lambda x:(x['date'] or '9999',x['type']!='Album'))
+
+def rec_albums(rec):
+    return rec_album_refs(rec)
 
 def song_candidates(song,artist='',budget=None,pages=2):
     budget=budget if budget is not None else {'left':12}
     records,errors,success=recordings_for_detailed(song,artist,budget,pages=pages)
-    hints={norm(artist)} if artist else set()
-    grouped={}
-    for r in records:
-        candidate=candidate_from_record(r)
-        albums=candidate['albums']
-        candidate['hint']=any(norm(n) in hints for n in candidate['artist_aliases'])
-        key=(norm(candidate['song']),norm(candidate['artist']))
-        previous=grouped.get(key)
-        if previous is None or (candidate['hint'],bool(albums),bool(candidate['date']),candidate['score'])>(previous['hint'],bool(previous['albums']),bool(previous['date']),previous['score']):
-            grouped[key]=candidate
-    result=list(grouped.values())
-    result.sort(key=lambda x:(x['hint'],x['score'],bool(x['albums']),x['date']),reverse=True)
-    return result,errors,success
+    items=[candidate_from_record(r) for r in records]
+    # A live-only exact match is not the end of a normal search. Try one evidence-backed original-language title.
+    weaker=[x for x in items if x['alternate'] and title_rank(x,song)>0]
+    if weaker and not any(x.get('albums') and not x['alternate'] for x in items) and not song_version_marker(song) and not errors and budget['left']>=2:
+        singers=[x['artist'] for x in weaker]
+        singer=artist or (singers[0] if all(same_candidate_artist(weaker[0],x) for x in weaker) else '')
+        if singer:
+            for name in cross_language_hints(song,singer)[:1]:
+                more,extra,ok=recordings_for_detailed(name,singer,budget,pages=1)
+                errors.extend(extra)
+                for row in more:
+                    x=candidate_from_record(row)
+                    if not x.get('albums') or x['alternate'] or not any(same_candidate_artist(x,y) for y in weaker): continue
+                    # Evidence-backed alternate names remain suggestions unless directly linked by MB.
+                    x['_mh_confirm']=True
+                    x['song_aliases']=unique_names(x['song_aliases']+[song]) if recording_title_matches(row,[song]) else x['song_aliases']
+                    x['_mh_query']=song
+                    items.append(x)
+    for x in items: x['hint']=bool(artist and any(latin_name(n)==latin_name(artist) for n in x.get('artist_aliases',[])))
+    return merge_song_candidates(items,song,artist),errors,success
 
 def choose_song(song,artist,budget):
     items,_,_ = song_candidates(song,artist,budget)
     return items
 
 def recent_song(items):
-    return sorted(items,key=lambda x:(bool(x['date']),x['date'],x['hint'],x['score']),reverse=True)
+    return sorted(items,key=lambda x:(bool(x.get('date')),x.get('date') or '',x.get('hint',False),x.get('score',0)),reverse=True)
 
 def complete_album_date(album,artist,budget):
     if not album: return None
@@ -922,13 +983,14 @@ def song_result(song,artist='',budget=None,buy=False,offset=0):
         c = matches[0]
         album = format_song_candidate(c,budget)
         out = f"### {c['song']}\n\n**歌手：** {c['artist']}\n\n"
+        if c.get('_mh_confirm'): out += '這是其他語言名稱的可能相符候選，請確認。\n\n'
         if c.get('date'): out += f"**歌曲首次發行：** {c['date']}\n\n"
         out += f"**所屬專輯／EP：** {album['title']}（{album['date'] or '日期未知'}）" if album else '所屬專輯／EP：暫時無法確認'
         if buy and album: out += '\n\n'+shops(album['title'],c['artist'])
         return out
     offset = max(0,int(offset))
-    out = f'### 「{song}」的同名歌曲\n\n**近期作品（第 {offset+1}–{min(offset+10,len(matches))} 首，按發行日期排序）**\n\n'
-    for i,c in enumerate(recent_song(matches)[offset:offset+10],offset+1):
+    out = f'### 「{song}」的同名歌曲\n\n**候選作品（第 {offset+1}–{min(offset+10,len(matches))} 首，優先顯示相符歌名）**\n\n'
+    for i,c in enumerate(matches[offset:offset+10],offset+1):
         a = c['albums'][0] if c['albums'] else {}
         out += f"{i}. **{c['song']}**\n   歌手：{c['artist']}\n   專輯／EP：{a.get('title') or '未確認'}\n   歌曲發行：{c['date'] or '未知'}\n\n"
     if len(matches)>offset+10: out += f'已取得 {len(matches)} 位不同歌手候選；可用 song_result("{song}", offset={offset+10}) 查看下一批。\n\n'

@@ -76,10 +76,10 @@ def literal(s):
 
 def suffix(s):
     q=re.sub(r'[?？!！。]+$','',s.strip())
-    m=re.fullmatch(r'(.+?)\s*(?:是|收錄於|收錄在|出自|來自)\s*(.*?)\s*哪(?:一)?(?:張|個)?(?:專輯|EP)(?:裡|中|的|嗎|呢)*',q,re.I)
+    m=re.fullmatch(r'(.+?)\s*(?:是|收錄於|收錄在|出自|來自)\s*(.*?)\s*哪(?:一)?(?:張|個)?(?:專輯|EP)(?:裡面|裡|中)?(?:的)?(?:收錄曲|收錄歌曲|歌曲|歌|曲目|一首歌)?(?:嗎|呢)?',q,re.I)
     if m:
         t=title(re.sub(r'^(?:請問|幫我查|我想知道)\s*','',m[1]))
-        a=title(m[2])
+        a=title(re.sub(r'的\s*$','',m[2]))
         if CURRENT.fullmatch(t): return 'related_album','song','','所屬專輯'
         if t: return 'related_album','song',t+(' by '+a if a else ''),'所屬專輯'
     for act,kind,pat in ACTIONS:
