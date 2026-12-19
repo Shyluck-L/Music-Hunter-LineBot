@@ -122,30 +122,70 @@ def translate_lyrics(lines):
 #         chars+=len(line)
 #     return output
 
-def find_lyrics(song,artist,album=''):
-    if not mh_budget.permit('lrclib'):
-        return None,[],'LRCLIB 查詢預算已達上限，請稍後再試。'
-    try:
-        params={'track_name':song,'artist_name':artist}
-        response=requests.get(LRCLIB+'/api/search',params=params,headers=HEADERS,timeout=(3,7))
-        if response.status_code==429:
-            raw=response.headers.get('Retry-After','60')
-            try: delay=int(raw)
-            except (TypeError,ValueError): delay=60
-            mh_budget.rate_limited('lrclib',delay)
-            return None,[],'LRCLIB 暫時限流，請稍後再試。'
-        if not response.ok:
-            return None,[],'LRCLIB 暫時無法取得資料。'
-        records=response.json()
-        if not isinstance(records,list):
-            return None,[],'LRCLIB 資料格式異常。'
-    except (requests.RequestException,ValueError):
-        return None,[],'LRCLIB 暫時無法連線。'
-    records=[x for x in records[:50] if isinstance(x,dict) and str(x.get('id','')).isdigit()]
-    for record in records:
-        item,lines=choose_lyrics([record],song,artist,'')
-        if item and (lines or item.get('instrumental')):
-            return item,lines,None
+def find_lyrics(song,artist,album='',recording_id='',song_aliases=None,artist_aliases=None):
+    titles=music.unique_names([song]+list(song_aliases or [])+music.aliases(song,music.SONGS)+music.song_title_forms(song))
+    artists=music.unique_names([artist]+list(artist_aliases or [])+music.artist_variants(artist))
+    if not music.song_version_marker(song):
+        titles=[t for t in titles if not music.song_version_marker(t)]
+    attempted=set()
+    received=[]
+    attempts=0
+    def matches(record):
+        title,singer=record.get('trackName',''),record.get('artistName','')
+        if not title or not singer: return None,[]
+        if not (any(base_title(t)==base_title(title) for t in titles) or music.recording_title_matches({'title':title},titles)): return None,[]
+        if not any(same_artist(a,n) or music.latin_name(a)==music.latin_name(n) for a in artists for n in music.song_title_forms(singer)): return None,[]
+        return choose_lyrics([record],title,singer,album)
+    def request(params):
+        nonlocal attempts
+        key=tuple(sorted(params.items()))
+        if key in attempted or attempts>=4: return None,[],None
+        attempted.add(key)
+        if not mh_budget.permit('lrclib'):
+            return None,[],'LRCLIB 查詢預算已達上限，請稍後再試。'
+        attempts+=1
+        try:
+            response=requests.get(LRCLIB+'/api/search',params=params,headers=HEADERS,timeout=(3,7))
+            if response.status_code==429:
+                try: delay=int(response.headers.get('Retry-After','60'))
+                except (TypeError,ValueError): delay=60
+                mh_budget.rate_limited('lrclib',delay)
+                return None,[],'LRCLIB 暫時限流，請稍後再試。'
+            if not response.ok: return None,[],'LRCLIB 暫時無法取得資料。'
+            records=response.json()
+            if not isinstance(records,list): return None,[],'LRCLIB 資料格式異常。'
+        except (requests.RequestException,ValueError):
+            return None,[],'LRCLIB 暫時無法連線。'
+        for record in records[:50]:
+            if not isinstance(record,dict) or not str(record.get('id','')).isdigit(): continue
+            received.append(record)
+            item,lines=matches(record)
+            if item and (lines or item.get('instrumental')): return item,lines,None
+        return None,[],None
+    result=request({'track_name':song,'artist_name':artist})
+    if result[0] or result[2]: return result
+    if recording_id and len(titles)<5:
+        extra=music.expand_recording_names({'id':recording_id,'title':song,'_mh_names':titles},{'left':4},max_releases=2)
+        additions=music.recording_names(extra)
+        if not music.song_version_marker(song): additions=[t for t in additions if not music.song_version_marker(t)]
+        titles=music.unique_names(titles+additions)
+        artists=music.unique_names(artists+[a for a in music.credited_names(extra) if a!='未知歌手'])
+    for record in received:
+        item,lines=matches(record)
+        if item and (lines or item.get('instrumental')): return item,lines,None
+    def latin(text):
+        return any(c.isalpha() and ord(c)<128 for c in text)
+    pairs=[]
+    for t in titles[:4]:
+        for a in artists[:4]:
+            if (t,a)!=(song,artist): pairs.append((t,a))
+    pairs.sort(key=lambda pair:(pair[0]!=song and latin(pair[0])==latin(pair[1]),latin(pair[0])==latin(pair[1]),pair[0]!=song,pair[1]!=artist),reverse=True)
+    queries=[{'track_name':t,'artist_name':a} for t,a in pairs[:2]]
+    for t in titles[:3]: queries.append({'track_name':t})
+    for params in queries:
+        if attempts>=4: break
+        result=request(params)
+        if result[0] or result[2]: return result
     return None,[],'找不到歌名與歌手相符的歌詞。'
 
 def show_lyrics(uid,song='',artist='',original_only=False):
@@ -157,7 +197,7 @@ def show_lyrics(uid,song='',artist='',original_only=False):
     album=state.get('album','')
     if not album and item.get('albums'):
         album=(item['albums'][0] or {}).get('title','')
-    record,lines,err=find_lyrics(song,artist,album)
+    record,lines,err=find_lyrics(song,artist,album,item.get('id',''),item.get('song_aliases',[]),item.get('artist_aliases',[]))
     if err:
         return core.push_text(uid,err+' 可貼上想理解的原文片段。')
     if record.get('instrumental') and not lines:

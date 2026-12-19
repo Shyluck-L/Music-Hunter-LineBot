@@ -465,36 +465,68 @@ def closeness(a,b):
     return 1.0 if a==b else SequenceMatcher(None,a,b).ratio()
 
 def album_matches(title,artist):
-    raw = title.strip(' 「」『』"\'')
-    expanded = re.sub(r'\bf\*+ing\b','fucking',raw,flags=re.I)
-    variants = list(dict.fromkeys([raw,expanded,expanded.rstrip('.!?')]))
-    queries = []
-    if artist: queries.append(f'releasegroup:"{music.esc(expanded)}" AND artist:"{music.esc(artist)}"')
-    queries.extend(f'releasegroup:"{music.esc(x)}"' for x in variants)
-    budget,found,errors = {'left':8},{},[]
+    raw=title.strip(' 「」『』"\'')
+    expanded=re.sub(r'\bf\*+ing\b','fucking',raw,flags=re.I)
+    variants=list(dict.fromkeys([raw,expanded,expanded.rstrip('.!?')]))
+    queries=[]
+    budget,found,errors,pending={'left':10},{},[],{}
+    for name in variants[:3]:
+        clause=f'(releasegroup:"{music.esc(name)}" OR alias:"{music.esc(name)}" OR release:"{music.esc(name)}")'
+        if artist: queries.append(clause+music.artist_clause(artist))
+        queries.append(clause)
+    def accept(g):
+        if not g.get('id') or g.get('primary-type') not in ('Album','EP'): return
+        singer=core.credit(g)
+        ars=1.0 if not artist or music.same_artist(g,artist) else closeness(artist,singer)
+        if artist and ars<0.90: return
+        ts=max((closeness(name,n) for name in variants for n in music.group_names(g)),default=0.0)
+        if ts<1 and (not artist or ts<0.92 or ars<0.93 or len(compact_title(raw))<7):
+            if artist and ars>=1: pending[g['id']]=g
+            return
+        k=(compact_title(g['title']),compact_title(singer))
+        rank=(ts,ars,g.get('first-release-date') or '')
+        if k not in found or rank>found[k][0]: found[k]=(rank,g)
     for query in dict.fromkeys(queries):
         check_job()
-        data,err = music.mb('release-group',{'query':query,'limit':100},budget)
+        if budget['left']<=0: break
+        data,err=music.mb('release-group',{'query':query,'limit':100},budget)
         if err:
             errors.append(str(err))
-            if '額度' in str(err) or '429' in str(err): break
+            if '額度' in str(err) or '429' in str(err) or '預算' in str(err): break
             continue
-        for g in (data or {}).get('release-groups',[]):
-            if not g.get('id') or g.get('primary-type') not in ('Album','EP'): continue
-            singer = core.credit(g)
-            ts = closeness(raw,g.get('title',''))
-            ars = 1.0 if not artist or music.same_artist(g,artist) else closeness(artist,singer)
-            if ts<1 and (not artist or ts<0.92 or ars<0.93 or len(compact_title(raw))<7): continue
-            if artist and ars<0.90: continue
-            k = (compact_title(g['title']),compact_title(singer))
-            rank = (ts,ars,g.get('first-release-date') or '')
-            if k not in found or rank>found[k][0]: found[k] = (rank,g)
+        for g in (data or {}).get('release-groups',[]): accept(g)
         if found and all(x[0][0]>=1 for x in found.values()): break
-        if budget['left']<=0: break
-    ranked = sorted(found.values(),key=lambda x:x[0],reverse=True)
+        if artist and pending and budget['left']>=2: break
+    if not found and not errors and artist and not pending and budget['left']>=2:
+        ident=music.artist_identity(artist,budget)
+        if ident.get('id') and budget['left']>0:
+            query=f'(releasegroup:"{music.esc(expanded)}" OR alias:"{music.esc(expanded)}" OR release:"{music.esc(expanded)}")'+music.artist_clause(artist)
+            data,err=music.mb('release-group',{'query':query,'limit':100},budget)
+            if err: errors.append(str(err))
+            else:
+                for g in (data or {}).get('release-groups',[]): accept(g)
+    if not found and not errors:
+        for g in sorted(pending.values(),key=lambda x:int(x.get('score') or 0),reverse=True)[:3]:
+            if budget['left']<=0: break
+            accept(music.expand_group_names(g,budget))
+            if found: break
+    if not found and not errors and artist and budget['left']>=1:
+        for name in music.cross_language_hints(raw,artist,'album')[:2]:
+            if budget['left']<=0: break
+            query=f'(releasegroup:"{music.esc(name)}" OR alias:"{music.esc(name)}" OR release:"{music.esc(name)}")'+music.artist_clause(artist)
+            data,err=music.mb('release-group',{'query':query,'limit':30},budget)
+            if err: errors.append(str(err)); break
+            for g in (data or {}).get('release-groups',[]):
+                if not g.get('id') or g.get('primary-type') not in ('Album','EP') or not music.same_artist(g,artist): continue
+                if not any(music.latin_name(n)==music.latin_name(name) for n in music.group_names(g)): continue
+                # Web-derived name is not silently treated as verified identity; require selection.
+                g={**g,'_mh_confirm':True}
+                found[(compact_title(g['title']),compact_title(core.credit(g)))]=((1.0,1.0,g.get('first-release-date') or ''),g)
+            if found: break
+    ranked=sorted(found.values(),key=lambda x:x[0],reverse=True)
     if ranked and artist:
-        best = ranked[0][0]
-        ranked = [x for x in ranked if x[0][0]>=best[0]-0.02 and x[0][1]>=best[1]-0.03]
+        best=ranked[0][0]
+        ranked=[x for x in ranked if x[0][0]>=best[0]-0.02 and x[0][1]>=best[1]-0.03]
     return [x[1] for x in ranked],errors
 
 def remember_album(uid,g,keep_song=False):

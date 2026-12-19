@@ -150,14 +150,14 @@ def route(raw,s):
     if s.get('awaiting_translation') and ('\n' in x or len(x.split())>=8): return make('translate','text',x,raw=x)
     if mode=='lyric': return make('identify','lyric',x,raw=x)
     if mode=='pasted-lyrics': return make('translate','text',x,raw=x)
-    if mode in ('song','album'): return make('search',mode,*named(x,mode=='album'),raw=x)
+    if mode in ('song','album'): return make('search',mode,*named(x,mode=='album' or bool(re.search(r'\s的\s|[A-Za-z]的\s*|\s*的[A-Za-z]',x))),raw=x)
     if '\n' in x or len(x.split())>=9 or re.search(r'有一首.*歌詞|歌詞.*好像',x): return make('identify','lyric',x,raw=x)
     # Direct track selection by title is executed only if it matches visible track list.
     if s.get('active_list')=='tracklist' and any(str(t.get('song','')).casefold()==lower for t in s.get('tracklist',[])):
         return make('select_track_name','song',x,raw=x)
     if re.search(r'^(?:歌手|藝人)\s*[:：]|(?:的)?(?:所有|全部)歌曲$',x):
         return make('clarify_artist','',re.sub(r'^(?:歌手|藝人)\s*[:：]\s*','',x),raw=x)
-    t,a=named(x,False)
+    t,a=named(x,bool(re.search(r'\s的\s|[A-Za-z]的\s*|\s*的[A-Za-z]',x)))
     if a: return make('search','song',t,a,raw=x)
     if re.search(r'請問|幫我|我想|這首歌|那首歌|是什麼|是哪一首|你知道',x) or len(x)>100:
         return make('fallback','',x,raw=x)

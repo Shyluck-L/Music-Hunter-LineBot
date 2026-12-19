@@ -8,14 +8,14 @@ import mh_budget as budget
 import line_bot as bot
 
 core,music=bot.core,bot.music
-HELP=('🎵 Music Hunter V2.8\n\n'
+HELP=('🎵 Music Hunter V2.8.5\n\n'
       '搜尋歌曲／搜尋專輯／歌詞尋歌：可直接輸入自然語言，也可用 /1、/2、/3。\n'
       '歌曲：歌詞、歌詞解讀、歌曲背景、BPM／Key、拍號、歌曲版本、所屬專輯。\n'
       '專輯：曲目列表、專輯版本、Bonus Tracks、專輯背景、購買連結。\n'
       '可直接問「歌名 by 歌手的歌詞」「Perfect 的 BPM」「Positions Bonus Tracks」。\n'
       '候選可回覆「第三首的歌詞」「第二個版本」。/0 重開，返回可回到相關對象。\n'
       '查詢較久：查看上次結果；長結果：下一頁結果。歌詞依授權與帳號設定提供。')
-WELCOME='🎵 Music Hunter V2.8\n今天想查詢什麼？可點下方選項，或直接輸入歌名、專輯或歌詞片段。'
+WELCOME='🎵 Music Hunter V2.8.5\n今天想查詢什麼？可點下方選項，或直接輸入歌名、專輯或歌詞片段。'
 VIEWS, VIEW_LOCK={},threading.RLock()
 
 def invalidate(uid):
@@ -71,7 +71,7 @@ def options(uid,state):
     elif pending=='versions': pairs=[('歌曲版本','確認歌曲版本'),('專輯版本','確認專輯版本')]
     elif pending=='artist': pairs=[('搜尋歌曲','確認搜尋歌曲'),('搜尋專輯','確認搜尋專輯')]
     elif (state.get('active_list') or state.get('last_query')) and state.get('entity_type') not in ('song','album'):
-        pairs=[('查看更多','查看更多'),('搜尋專輯','切換搜尋專輯'),('縮小範圍','搜尋歌曲')]
+        pairs=([('查看更多','查看更多')] if state.get('active_list') else [])+[('搜尋專輯','切換搜尋專輯'),('縮小範圍','搜尋歌曲')]
         if state.get('last_query') and not state.get('active_list'): pairs.append(('放寬搜尋','補查歌曲'))
     elif state.get('entity_type')=='song':
         pairs=[('歌詞','歌詞'),('原文歌詞','原文歌詞'),('歌詞解讀','歌詞解讀'),('歌曲背景','歌曲背景'),('BPM／Key','BPM/Key'),('所屬專輯','所屬專輯'),('歌曲版本','歌曲版本')]
@@ -131,9 +131,11 @@ def album_ref(g):
 
 def song_ref(item):
     return {'id':item.get('id',''),'song':item.get('song',''),'artist':item.get('artist',''),
-            'date':item.get('date',''),'albums':item.get('albums',[]),'score':item.get('score',0)}
+            'date':item.get('date',''),'albums':item.get('albums',[]),'score':item.get('score',0),
+            'length':item.get('length'),'song_aliases':music.unique_names([item.get('song','')]+list(item.get('song_aliases') or [])),
+            'artist_aliases':music.unique_names([item.get('artist','')]+list(item.get('artist_aliases') or []))}
 
-def activate_song(uid,item,from_album=False,history=None):
+def activate_song(uid,item,from_album=False,history=None,keep_list=False):
     before=state(uid)
     if not item.get('id'):
         tell(uid,'這個候選尚未取得可核實的歌曲紀錄，請提供歌手重新搜尋。')
@@ -145,10 +147,12 @@ def activate_song(uid,item,from_album=False,history=None):
     a=before.get('selected_album') if from_album else None
     first=(item.get('albums') or [{}])[0]
     album=a or {'id':first.get('id',''),'title':first.get('title',''),'artist':item['artist'],'date':first.get('date','')}
+    list_fields={k:before[k] for k in ('active_list','candidate_type','candidates','shown','list_id','query','query_artist','pending_action','pending_detail','pending_medium','pending_related','more_fetched','tracklist','track_release_id','lyric_candidates','lyric_shown') if keep_list and k in before}
+    list_fields.setdefault('active_list','')
     core.update_state(uid,reset=True,entity_type='song',selected_song=item,selected_album=a,
         song=item['song'],artist=item['artist'],song_date=item['date'],album=album.get('title',''),
         album_id=album.get('id',''),album_artist=album.get('artist',''),focus='song',search_mode='idle',
-        active_list='',history=history[-12:],awaiting_translation=False)
+        history=history[-12:],awaiting_translation=False,**list_fields)
     return True
 
 def activate_album(uid,g,related=False,history=None):
@@ -208,14 +212,16 @@ def show_list(uid):
     tell(uid,'\n'.join(lines))
 
 def search_song(uid,title,artist='',action='song_info',detail='',raw=''):
+    if not artist: title,artist=music.split_known_artist(title)
     clear(uid,'song',title)
+    update(uid,query_artist=artist)
     if not title: return tell(uid,'請輸入歌名或歌名 by 歌手。')
     budget={'left':12}
     items,errors,success=lyrics.song_candidates(title,artist,budget,pages=2)
     print(f'[SongSearch] candidates={len(items)} success={success} errors={errors}',flush=True)
     items=[song_ref(x) for x in items if x.get('id') and x.get('song') and x.get('artist')]
     if not items:
-        update(uid,search_mode='idle',last_query=title)
+        update(uid,search_mode='idle',last_query=title,last_artist=artist,last_action=action,last_detail=detail)
         if success and not errors:
             if not artist:
                 data,err=music.mb('artist',{'query':f'artist:"{music.esc(title)}"','limit':20},budget)
@@ -230,6 +236,11 @@ def search_song(uid,title,artist='',action='song_info',detail='',raw=''):
                 if hits:
                     tell(uid,'找到可能相符的歌曲，請先選擇確認。')
                     return list_set(uid,'song',[song_ref(x) for x in hits],title,action,detail)
+            if not errors and artist and budget['left']>=2:
+                hits=music.cross_language_song_candidates(title,artist,budget)
+                if hits:
+                    tell(uid,'找到其他語言名稱可能相符的歌曲，請先選擇確認。')
+                    return list_set(uid,'song',[song_ref(x) for x in hits],title,action,detail)
         return tell(uid,('音樂資料庫暫時未能完整查詢。' if errors or not success else '目前未找到相符的歌曲。')+'可補充歌手、輸入「搜尋專輯」，或重新查詢。')
     if len(items)==1:
         if activate_song(uid,items[0]): return song_action(uid,action,detail,raw)
@@ -239,13 +250,15 @@ def search_song(uid,title,artist='',action='song_info',detail='',raw=''):
         if errors: tell(uid,'部分資料來源暫時未回應；候選可能不完整。')
 
 def search_album(uid,title,artist='',action='album_info',detail='',raw='',related=False):
+    if not artist: title,artist=music.split_known_artist(title)
     if not related: clear(uid,'album',title)
+    update(uid,query_artist=artist)
     if not title: return tell(uid,'請輸入專輯名稱。')
     items,errors=bot.album_matches(title,artist)
     if not items:
-        if not related: update(uid,search_mode='idle',last_query=title)
+        if not related: update(uid,search_mode='idle',last_query=title,last_artist=artist,last_action=action,last_detail=detail)
         return tell(uid,'專輯資料暫時未能可靠確認。可補充歌手或完整名稱。')
-    if len(items)==1:
+    if len(items)==1 and not items[0].get('_mh_confirm'):
         activate_album(uid,items[0],related)
         return album_action(uid,action,detail,raw)
     list_set(uid,'album',items,title,action,detail,related,medium=raw)
@@ -260,7 +273,9 @@ def related_album(uid):
     for a in albums[:8]:
         data,err=music.mb('release-group/'+a['id'],{'inc':'artist-credits'},{'left':2})
         if data and data.get('id')==a['id'] and not err: groups.append(data)
-    if not groups: return tell(uid,'目前未能確認這首歌曲所屬正式專輯／EP。')
+    if not groups:
+        names=music.unique_names([a.get('title','') for a in albums])
+        return tell(uid,('已取得收錄專輯名稱：'+'、'.join(names)+'\n詳細專輯資料暫時無法取得，可稍後重試「所屬專輯」。') if names else '目前未能確認這首歌曲所屬正式專輯／EP。')
     if len(groups)==1:
         activate_album(uid,groups[0],True); return album_info(uid)
     update(uid,related_parent=snapshot(s))
@@ -401,7 +416,9 @@ def track(uid,rid,artist=''):
             singer=core.credit(r)
             if singer=='未知歌手': singer=core.credit(t)
             if singer=='未知歌手': singer=artist or a['artist']
-            tracks.append({'id':r['id'],'song':name,'artist':singer,'albums':[{'id':a['id'],'title':a['title'],'date':a.get('date','')}],'date':r.get('first-release-date','')})
+            same_names=music.unique_names([name]+music.recording_names(r))
+            singers=music.unique_names([singer]+music.credited_names(r)+music.credited_names(t))
+            tracks.append({'id':r['id'],'song':name,'artist':singer,'albums':[{'id':a['id'],'title':a['title'],'date':a.get('date','')}],'date':r.get('first-release-date',''),'length':r.get('length'),'song_aliases':same_names,'artist_aliases':singers})
     if not tracks: return tell(uid,'此版本沒有可確認的曲目資料。')
     update(uid,tracklist=tracks,track_release_id=rid,active_list='tracklist',list_id=secrets.token_hex(8),shown=len(tracks),focus='tracklist',search_mode='idle')
     lines=['💿 '+str(data.get('title') or a['title']),a['artist']]+[f'{i}. {t["song"]}' for i,t in enumerate(tracks,1)]
@@ -417,19 +434,19 @@ def selection(uid,n,action='',detail='',raw=''):
         if not found: return tell(uid,'此歌詞候選已失效。')
         x=found if found.get('id') else core.resolve_song(found['song'],found['artist'])
         if not x: return tell(uid,'這個歌詞候選尚未確認，請補充歌手或歌名。')
-        if activate_song(uid,x): return song_action(uid,action or 'song_info',detail,raw)
+        if activate_song(uid,x,keep_list=True): return song_action(uid,action or 'song_info',detail,raw)
         return
     if kind=='tracklist':
         items=s.get('tracklist',[])
         if not 1<=n<=min(len(items),s.get('shown',0)): return tell(uid,'目前曲目清單沒有這個編號。')
-        if activate_song(uid,items[n-1],True): return song_action(uid,action or 'song_info',detail,raw)
+        if activate_song(uid,items[n-1],True,keep_list=True): return song_action(uid,action or 'song_info',detail,raw)
         return
     items=s.get('candidates',[])
     if kind not in ('song','album','release'): return tell(uid,'目前沒有可選擇的編號清單，請先搜尋。')
     if not 1<=n<=min(len(items),s.get('shown',0)): return tell(uid,'目前顯示的清單沒有這個編號。')
     x=items[n-1]; pending=s.get('pending_action','')
     if kind=='song':
-        if activate_song(uid,x): return song_action(uid,action or pending,detail or s.get('pending_detail',''),raw)
+        if activate_song(uid,x,keep_list=True): return song_action(uid,action or pending,detail or s.get('pending_detail',''),raw)
     elif kind=='album':
         if action and action not in ('album_info','versions','bonus','bonus_detail','tracks','buy','album_story','ambiguous_versions'): return tell(uid,'目前清單是專輯候選，請選專輯操作。')
         related=s.get('pending_related',False)
@@ -444,7 +461,7 @@ def more(uid,raw):
         if s.get('shown',0)<len(s.get('candidates',[])): return show_list(uid)
         if kind=='song' and not s.get('more_fetched') and s.get('query'):
             update(uid,more_fetched=True)
-            results,errors,_=lyrics.song_candidates(s['query'],'',{'left':8},pages=4)
+            results,errors,_=lyrics.song_candidates(s['query'],s.get('query_artist',''),{'left':8},pages=4)
             # Keep displayed IDs/ordinals forever for this list; only append unseen.
             return list_set(uid,kind,results,s['query'],s.get('pending_action','song_info'),s.get('pending_detail',''),append=True)
         return tell(uid,'目前已顯示全部候選。可補充歌手或縮小搜尋範圍。')
@@ -523,16 +540,24 @@ def process(uid,raw):
         title=s.get('last_query','')
         if not title: return tell(uid,'請先輸入歌曲名稱。')
         candidates=[]
-        for artist in music.hint_artists(title)[:2]:
-            hits,_,_=lyrics.song_candidates(title,artist,{'left':4},pages=1)
+        original_artist=s.get('last_artist','')
+        artists=[original_artist] if original_artist else music.hint_artists(title)[:2]
+        for artist in artists:
+            remaining={'left':8}
+            hits,errors,success=lyrics.song_candidates(title,artist,remaining,pages=1)
+            if not hits and success and not errors:
+                hits,errors,_=music.suggest_song_candidates(title,artist,remaining)
+                if not hits and not errors: hits=music.cross_language_song_candidates(title,artist,remaining)
             candidates.extend(x for x in hits if x.get('id'))
-        if not candidates: return tell(uid,'補查後仍無可核實歌曲。可補充歌手。')
-        unique={x['id']:x for x in candidates}
+        if not candidates: return tell(uid,'補查後仍無可核實歌曲。可補充歌手或稍後再試。')
+        unique={x['id']:song_ref(x) for x in candidates}
+        pending_action=s.get('last_action','song_info'); pending_detail=s.get('last_detail','')
         clear(uid)
-        return list_set(uid,'song',list(unique.values()),title,'song_info')
+        update(uid,query_artist=original_artist)
+        return list_set(uid,'song',list(unique.values()),title,pending_action,pending_detail)
     if raw=='切換搜尋專輯':
         t=s.get('query') or s.get('last_query')
-        if t: return search_album(uid,t)
+        if t: return search_album(uid,t,s.get('query_artist') or s.get('last_artist',''))
         clear(uid,'album'); return tell(uid,'請輸入專輯名稱。')
     intent=router.route(raw,s); a=intent.action
     if a=='help': return tell(uid,HELP)
